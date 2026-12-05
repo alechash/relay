@@ -9,6 +9,7 @@ import {
   getCard,
   listComments,
   moveCard,
+  mutateLabels,
   PRIORITIES,
   updateCard,
 } from "../core/cards";
@@ -31,10 +32,14 @@ const cardFilters = z.object({
   q: z.string().max(500).optional().describe("Text search: every term must appear in title or description"),
   board_id: z.string().optional(),
   column_id: z.string().optional(),
-  status: z.string().max(100).optional().describe("Column name, case-insensitive (e.g. 'Doing')"),
-  label: z.string().optional().describe("Single label (kept for compatibility; same as labels=[label])"),
-  labels: z.array(z.string()).max(20).optional(),
-  label_mode: z.enum(["all", "any"]).optional().describe("How multiple labels combine. Default all"),
+  status: z
+    .union([z.string().min(1).max(100), z.array(z.string().min(1).max(100)).min(1).max(20)])
+    .optional()
+    .describe("Column name(s), case-insensitive; a list matches any of them. Unknown names are rejected (422)"),
+  label: z.string().min(1).max(64).optional().describe("Legacy single label; always required in addition to `labels`"),
+  labels: z.array(z.string().min(1).max(64)).max(50).optional().describe("Empty array = no label filter"),
+  label_mode: z.enum(["all", "any"]).optional().describe("How `labels` combine. Default all"),
+  label_match_mode: z.enum(["all", "any"]).optional().describe("Alias of label_mode"),
   assignee: z.string().optional(),
   priority: z.enum(PRIORITIES).optional(),
   archived: z.enum(["false", "true", "all"]).optional().describe("Default false"),
@@ -43,7 +48,12 @@ const cardFilters = z.object({
   due_after: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD").optional().describe("Inclusive"),
   due_before: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD").optional().describe("Inclusive"),
   updated_since: z.string().optional().describe("ISO timestamp"),
-  sort: z.enum(["updated", "created", "due", "position", "number"]).optional(),
+  sort: z.enum(["updated", "created", "due", "position", "number"]).optional().describe("Legacy; prefer sort_by"),
+  sort_by: z.enum(["created_at", "updated_at", "due_date", "position", "number"]).optional().describe("Default updated_at"),
+  sort_direction: z
+    .enum(["asc", "desc"])
+    .optional()
+    .describe("Default desc for created_at/updated_at, asc otherwise. Cards without a due date always sort last; ties break on card number"),
   limit: z.number().int().min(1).max(200).optional(),
   offset: z.number().int().min(0).optional(),
 });
@@ -195,7 +205,7 @@ export const operations: Operation[] = [
     description: "Same filters as search_cards, but returns full card objects. Prefer search_cards for finding cards.",
     access: "read",
     input: cardFilters,
-    handler: (ctx, i) => listCards(ctx, i),
+    handler: (ctx, i) => listCards(ctx, { ...i, label_mode: i.label_mode ?? i.label_match_mode }),
   }),
   op({
     name: "search_cards",
@@ -211,11 +221,17 @@ export const operations: Operation[] = [
     access: "read",
     input: cardFilters.extend({
       query: z.string().max(500).optional().describe("Alias of q"),
-      tags: z.array(z.string()).max(20).optional().describe("Alias of labels"),
+      tags: z.array(z.string().min(1).max(64)).max(50).optional().describe("Alias of labels"),
       detail: z.enum(["summary", "full"]).optional().describe("Default summary"),
     }),
     handler: (ctx, i) =>
-      searchCards(ctx, { ...i, q: i.q ?? i.query, labels: [...(i.labels ?? []), ...(i.tags ?? [])], limit: i.limit ?? 25 }),
+      searchCards(ctx, {
+        ...i,
+        q: i.q ?? i.query,
+        labels: [...(i.labels ?? []), ...(i.tags ?? [])],
+        label_mode: i.label_mode ?? i.label_match_mode,
+        limit: i.limit ?? 25,
+      }),
   }),
   op({
     name: "create_card",
@@ -279,6 +295,7 @@ export const operations: Operation[] = [
         .max(MAX_BATCH),
       atomic: z.boolean().optional().describe("Default true: all-or-nothing validation"),
       idempotency_key: z.string().min(1).max(200).optional(),
+      detail: z.enum(["summary", "full"]).optional().describe("Card shape in results/cards. Default summary; full = same objects as get_card"),
       reason,
     }),
     handler: (ctx, i) =>
@@ -323,6 +340,7 @@ export const operations: Operation[] = [
         .max(MAX_BATCH),
       atomic: z.boolean().optional().describe("Default true"),
       idempotency_key: z.string().min(1).max(200).optional(),
+      detail: z.enum(["summary", "full"]).optional().describe("Card shape in results/cards. Default summary"),
       reason,
     }),
     handler: (ctx, i) => batchUpdateCards(ctx, { ...i, updates: i.updates.map(({ status, ...u }) => ({ ...u, column: u.column ?? status })) }),
@@ -360,6 +378,29 @@ export const operations: Operation[] = [
       reason,
     }),
     handler: (ctx, i) => updateCard(ctx, i),
+  }),
+  op({
+    name: "add_card_labels",
+    method: "POST",
+    path: "/cards/{card_id}/labels",
+    tag: "Labels",
+    summary: "Add labels to a card (safe under concurrent edits)",
+    description:
+      "Set-union with the card's current labels, applied as compare-and-swap with automatic retry, so concurrent taggers never lose each other's labels. Already-present labels are a no-op (changed=false, no history event). Case-insensitive; first spelling kept.",
+    access: "write",
+    input: z.object({ card_id: cardRef, labels: z.array(z.string().min(1).max(64)).min(1).max(50), reason }),
+    handler: (ctx, i) => mutateLabels(ctx, { ...i, mode: "add" }),
+  }),
+  op({
+    name: "remove_card_labels",
+    method: "DELETE",
+    path: "/cards/{card_id}/labels",
+    tag: "Labels",
+    summary: "Remove labels from a card (safe under concurrent edits)",
+    description: "Removes the given labels (case-insensitive) using compare-and-swap with retry. Absent labels are a no-op (changed=false).",
+    access: "write",
+    input: z.object({ card_id: cardRef, labels: z.array(z.string().min(1).max(64)).min(1).max(50), reason }),
+    handler: (ctx, i) => mutateLabels(ctx, { ...i, mode: "remove" }),
   }),
   op({
     name: "move_card",

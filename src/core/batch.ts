@@ -37,7 +37,15 @@ async function withIdempotency<T>(ctx: Ctx, key: string | undefined, run: () => 
 
 function summarize(results: ItemResult[], atomic: boolean, applied: boolean) {
   const failed = results.filter((r) => !r.ok).length;
-  return { atomic, applied, succeeded: results.length - failed, failed, results };
+  return {
+    atomic,
+    applied,
+    succeeded: results.length - failed,
+    failed,
+    results,
+    /** Successfully written cards, in input order (convenience view of `results`). */
+    cards: results.filter((r): r is Extract<ItemResult, { ok: true }> => r.ok).map((r) => r.card),
+  };
 }
 
 export interface BatchCreateItem extends Omit<CreateCardInput, "reason"> {
@@ -46,7 +54,7 @@ export interface BatchCreateItem extends Omit<CreateCardInput, "reason"> {
 
 export async function batchCreateCards(
   ctx: Ctx,
-  input: { board_id?: string; column?: string; cards: BatchCreateItem[]; atomic?: boolean; idempotency_key?: string; reason?: string },
+  input: { board_id?: string; column?: string; cards: BatchCreateItem[]; atomic?: boolean; idempotency_key?: string; reason?: string; detail?: "summary" | "full" },
 ) {
   const atomic = input.atomic !== false;
   return withIdempotency(ctx, input.idempotency_key, async () => {
@@ -78,7 +86,7 @@ export async function batchCreateCards(
       try {
         const { client_ref, ...rest } = item;
         const card = await createCard(ctx, { ...rest, reason: input.reason });
-        results.push({ index, ok: true, card: compact(card), client_ref });
+        results.push({ index, ok: true, card: input.detail === "full" ? card : compact(card), client_ref });
       } catch (e) {
         results.push({ index, ok: false, error: errOf(e), client_ref: item.client_ref });
       }
@@ -94,7 +102,10 @@ export interface BatchUpdateItem extends Omit<UpdateCardInput, "reason"> {
   client_ref?: string;
 }
 
-export async function batchUpdateCards(ctx: Ctx, input: { updates: BatchUpdateItem[]; atomic?: boolean; idempotency_key?: string; reason?: string }) {
+export async function batchUpdateCards(
+  ctx: Ctx,
+  input: { updates: BatchUpdateItem[]; atomic?: boolean; idempotency_key?: string; reason?: string; detail?: "summary" | "full" },
+) {
   const atomic = input.atomic !== false;
   return withIdempotency(ctx, input.idempotency_key, async () => {
     const seen = new Map<string, number>();
@@ -140,7 +151,7 @@ export async function batchUpdateCards(ctx: Ctx, input: { updates: BatchUpdateIt
           card = await moveCard(ctx, { card_id: u.card_id, column_id, column, position, expected_version: version, reason: input.reason });
         }
         if (!card) throw new ApiError("bad_request", "Nothing to change");
-        results.push({ index, ok: true, card: compact(card), client_ref });
+        results.push({ index, ok: true, card: input.detail === "full" ? card : compact(card), client_ref });
       } catch (e) {
         results.push({ index, ok: false, error: errOf(e), client_ref: u.client_ref });
       }

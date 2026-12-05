@@ -570,6 +570,7 @@ describe("relay", () => {
       assert.equal(payload.version, 1);
       assert.equal(payload.card.title, "Build feature X");
       assert.equal(payload.column.name, "Ready for Dev");
+      assert.deepEqual(payload.review, { status: "none", bypass_review: false, bypass_source: null });
       assert.ok(!first.body.includes(hook.secret), "secret never in payload");
       const expected = "sha256=" + createHmac("sha256", hook.secret).update(`${first.headers["x-relay-timestamp"]}.${first.body}`).digest("hex");
       assert.equal(first.headers["x-relay-signature"], expected);
@@ -654,6 +655,73 @@ describe("relay", () => {
     assert.deepEqual((await r.json()).matched, []);
     r = await send("pull_request", { action: "opened", pull_request: pr(), repository: { full_name: "someone/else" } });
     assert.equal(r.status, 202);
+  });
+
+  test("#46 list_cards: status lists, unknown statuses rejected, sort_by/direction with stable ties", async () => {
+    const b = await ok("POST", "/boards", { body: { name: "Sorts", columns: ["A", "B", "C"] } });
+    await ok("POST", "/cards/batch", {
+      body: {
+        board_id: b.id,
+        cards: [
+          { title: "s1", status: "A", due_on: "2026-02-01" },
+          { title: "s2", status: "B" },
+          { title: "s3", status: "C", due_on: "2026-01-01" },
+          { title: "s4", status: "A", due_on: "2026-02-01" },
+        ],
+      },
+    });
+    let r = await ok("GET", `/cards?board_id=${b.id}&status=A&status=b&sort_by=number`);
+    assert.deepEqual(r.cards.map((c) => c.title), ["s1", "s2", "s4"]);
+    r = await ok("GET", `/search?board_id=${b.id}&status=A,C&sort=number`);
+    assert.deepEqual(r.cards.map((c) => c.title), ["s1", "s3", "s4"]);
+    const bad = await call("GET", `/cards?board_id=${b.id}&status=Nope`);
+    assert.equal(bad.status, 422);
+    assert.deepEqual(bad.data.error.details.unknown_statuses, ["Nope"]);
+
+    r = await ok("GET", `/cards?board_id=${b.id}&sort_by=due_date`);
+    assert.deepEqual(r.cards.map((c) => c.title), ["s3", "s1", "s4", "s2"], "asc, ties by number, no due date last");
+    r = await ok("GET", `/cards?board_id=${b.id}&sort_by=due_date&sort_direction=desc`);
+    assert.deepEqual(r.cards.map((c) => c.title), ["s1", "s4", "s3", "s2"], "desc still puts missing due dates last");
+    r = await ok("GET", `/cards?board_id=${b.id}&sort_by=position`);
+    assert.deepEqual(r.cards.map((c) => c.title), ["s1", "s4", "s2", "s3"]);
+    const p1 = await ok("GET", `/cards?board_id=${b.id}&sort_by=due_date&limit=2`);
+    const p2 = await ok("GET", `/cards?board_id=${b.id}&sort_by=due_date&limit=2&offset=2`);
+    assert.equal(new Set([...p1.cards, ...p2.cards].map((c) => c.id)).size, 4, "pages don't overlap");
+  });
+
+  test("#45 labels: legacy label is ANDed, add/remove tools are idempotent and race-safe", async () => {
+    const b = await ok("POST", "/boards", { body: { name: "Tags", columns: ["Todo"] } });
+    const [x, y] = (
+      await ok("POST", "/cards/batch", { body: { board_id: b.id, detail: "full", cards: [{ title: "x", labels: ["a", "b"] }, { title: "y", labels: ["c"] }] } })
+    ).cards;
+    let r = await ok("GET", `/search?board_id=${b.id}&label=a&labels=b,c&label_match_mode=any`);
+    assert.deepEqual(r.cards.map((c) => c.title), ["x"], "label=a is required even in any mode");
+    r = await ok("GET", `/search?board_id=${b.id}&labels=A,a,c&label_mode=any&sort_by=number`);
+    assert.deepEqual(r.cards.map((c) => c.title), ["x", "y"]);
+
+    let res = await ok("POST", `/cards/${y.id}/labels`, { body: { labels: ["d", "C"] } });
+    assert.deepEqual(res.labels, ["c", "d"]);
+    assert.equal(res.changed, true);
+    res = await ok("POST", `/cards/${y.id}/labels`, { body: { labels: ["d"] } });
+    assert.equal(res.changed, false);
+    res = await ok("DELETE", `/cards/${y.id}/labels?labels=zzz`);
+    assert.equal(res.changed, false);
+    assert.equal((await call("POST", `/cards/${y.id}/labels`, { body: { labels: [] } })).status, 422);
+
+    // concurrent taggers: nobody's label is lost
+    await Promise.all(["p", "q", "r", "s"].map((l) => ok("POST", `/cards/${x.id}/labels`, { body: { labels: [l] } })));
+    assert.deepEqual((await ok("GET", `/cards/${x.id}`)).labels.sort(), ["a", "b", "p", "q", "r", "s"]);
+    res = await ok("DELETE", `/cards/${x.id}/labels?labels=p,Q`);
+    assert.deepEqual(res.labels.sort(), ["a", "b", "r", "s"]);
+  });
+
+  test("#43 batch: detail=full returns full cards; MCP version tracks the tool schema", async () => {
+    const b = await ok("POST", "/boards", { body: { name: "Full", columns: ["Todo"] } });
+    const r = await ok("POST", "/cards/batch", { body: { board_id: b.id, detail: "full", cards: [{ title: "f1", description: "desc" }] } });
+    assert.equal(r.cards[0].description, "desc");
+    assert.ok(r.cards[0].created_by);
+    const init = await mcp(ADMIN, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    assert.match(init.data.result.serverInfo.version, /^1\.\d+\.[0-9a-z]+$/);
   });
 
   test("revoked tokens stop working", async () => {

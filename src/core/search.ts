@@ -1,5 +1,5 @@
 import type { Ctx } from "../context";
-import { badRequest } from "../lib/errors";
+import { ApiError, badRequest } from "../lib/errors";
 import { nowIso, parseJson } from "../lib/util";
 import { getCardRow, writeCard } from "./cards";
 import { cardOut } from "./serialize";
@@ -11,16 +11,21 @@ import { cardOut } from "./serialize";
  * - `q`: whitespace-separated terms; every term must appear (case-insensitive) in the title or
  *   description. A term like `#42` or `42` also matches that card number.
  * - `labels`: with `label_mode: "all"` (default) a card must carry every label; with "any", at least one.
+ *   The legacy single `label` is always required (ANDed with the `labels` predicate). Values are
+ *   trimmed and de-duplicated case-insensitively; an empty `labels` array is treated as omitted.
  *   Label matching is case-insensitive.
  * - `due_after` / `due_before`: inclusive, YYYY-MM-DD. Either implies the card has a due date.
- * - `status`: column name (case-insensitive), e.g. "Doing". Combine with `board_id` to be unambiguous.
+ * - `status`: one or more column names (case-insensitive, OR within the list), e.g. ["Doing", "Review"].
+ *   Every name must match an existing column (on `board_id` if given), otherwise 422.
+ * - Sorting: `sort_by` + `sort_direction`, or the legacy `sort`. Cards without a due date always sort
+ *   last. Ties break on card number, so pagination is stable.
  * - All filters combine with AND.
  */
 export interface CardFilters {
   q?: string;
   board_id?: string;
   column_id?: string;
-  status?: string;
+  status?: string | string[];
   label?: string;
   labels?: string[];
   label_mode?: "any" | "all";
@@ -33,12 +38,43 @@ export interface CardFilters {
   due_after?: string;
   updated_since?: string;
   sort?: "updated" | "created" | "due" | "position" | "number";
+  sort_by?: "created_at" | "updated_at" | "due_date" | "position" | "number";
+  sort_direction?: "asc" | "desc";
   limit?: number;
   offset?: number;
 }
 
 function escapeLike(s: string) {
   return `%${s.replace(/[\\%_]/g, (m) => "\\" + m)}%`;
+}
+
+/** Trim, drop empties, de-duplicate case-insensitively (first spelling wins). */
+function dedupe(values: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const v of values) {
+    const t = v.trim();
+    if (t && !seen.has(t.toLowerCase())) seen.add(t.toLowerCase()), out.push(t);
+  }
+  return out;
+}
+
+/** Rejects status names that match no column, instead of silently returning nothing. */
+async function validateStatuses(ctx: Ctx, f: CardFilters) {
+  const statuses = dedupe(Array.isArray(f.status) ? f.status : f.status ? [f.status] : []);
+  if (!statuses.length) return;
+  const args: unknown[] = [...statuses.map((s) => s.toLowerCase())];
+  let sql = `SELECT DISTINCT lower(name) AS n FROM columns WHERE lower(name) IN (${statuses.map(() => "?").join(", ")})`;
+  if (f.board_id) (sql += ` AND board_id = ?`), args.push(f.board_id);
+  const { results } = await ctx.db.prepare(sql).bind(...args).all<{ n: string }>();
+  const known = new Set(results.map((r) => r.n));
+  const unknown = statuses.filter((s) => !known.has(s.toLowerCase()));
+  if (unknown.length) {
+    const scope = f.board_id ? "on this board" : "on any board";
+    throw new ApiError("validation_error", `Unknown status ${unknown.map((u) => `'${u}'`).join(", ")}: no column with that name ${scope}`, {
+      unknown_statuses: unknown,
+    });
+  }
 }
 
 function buildWhere(f: CardFilters): { sql: string; args: unknown[] } {
@@ -57,10 +93,16 @@ function buildWhere(f: CardFilters): { sql: string; args: unknown[] } {
   }
   if (f.board_id) where.push(`c.board_id = ?`), args.push(f.board_id);
   if (f.column_id) where.push(`c.column_id = ?`), args.push(f.column_id);
-  if (f.status) where.push(`lower(col.name) = lower(?)`), args.push(f.status.trim());
-  const labels = [...(f.labels ?? []), ...(f.label ? [f.label] : [])].map((l) => l.trim()).filter(Boolean);
+  const statuses = dedupe(Array.isArray(f.status) ? f.status : f.status ? [f.status] : []);
+  if (statuses.length) {
+    where.push(`lower(col.name) IN (${statuses.map(() => "lower(?)").join(", ")})`);
+    args.push(...statuses);
+  }
+  const has = `EXISTS (SELECT 1 FROM json_each(c.labels) j WHERE lower(j.value) = lower(?))`;
+  const label = f.label?.trim();
+  if (label) where.push(has), args.push(label);
+  const labels = dedupe(f.labels ?? []);
   if (labels.length) {
-    const has = `EXISTS (SELECT 1 FROM json_each(c.labels) j WHERE lower(j.value) = lower(?))`;
     const parts = labels.map(() => has);
     where.push(f.label_mode === "any" ? `(${parts.join(" OR ")})` : parts.join(" AND "));
     args.push(...labels);
@@ -81,15 +123,35 @@ function buildWhere(f: CardFilters): { sql: string; args: unknown[] } {
   return { sql: where.length ? "WHERE " + where.join(" AND ") : "", args };
 }
 
-const ORDER = {
-  updated: "c.updated_at DESC",
-  created: "c.created_at DESC",
-  due: "c.due_on IS NULL, c.due_on ASC, c.number ASC",
-  position: "c.board_id, col.position, c.position",
-  number: "c.number ASC",
-};
+const LEGACY_SORT = {
+  updated: ["updated_at", "desc"],
+  created: ["created_at", "desc"],
+  due: ["due_date", "asc"],
+  position: ["position", "asc"],
+  number: ["number", "asc"],
+} as const;
+
+/** ORDER BY with a deterministic tie-breaker (card number) so pages never overlap or skip. */
+function orderBy(f: CardFilters): string {
+  const [by, defDir] = f.sort_by ? [f.sort_by, f.sort_by === "updated_at" || f.sort_by === "created_at" ? "desc" : "asc"] : LEGACY_SORT[f.sort ?? "updated"];
+  const dir = (f.sort_direction ?? defDir) === "desc" ? "DESC" : "ASC";
+  switch (by) {
+    case "created_at":
+      return `c.created_at ${dir}, c.number ${dir}`;
+    case "updated_at":
+      return `c.updated_at ${dir}, c.number ${dir}`;
+    case "due_date":
+      return `c.due_on IS NULL, c.due_on ${dir}, c.number ASC`;
+    case "position":
+      // Board order, then column order, then position within the column.
+      return `b.position ${dir}, col.position ${dir}, c.position ${dir}, c.number ASC`;
+    default:
+      return `c.number ${dir}`;
+  }
+}
 
 async function query(ctx: Ctx, f: CardFilters, defaultLimit: number) {
+  await validateStatuses(ctx, f);
   const { sql, args } = buildWhere(f);
   const limit = Math.min(Math.max(f.limit ?? defaultLimit, 1), 200);
   const offset = Math.max(f.offset ?? 0, 0);
@@ -99,7 +161,7 @@ async function query(ctx: Ctx, f: CardFilters, defaultLimit: number) {
       .prepare(
         `SELECT c.*, col.name AS column_name, b.name AS board_name,
           (SELECT COUNT(*) FROM events e WHERE e.card_id = c.id AND e.review_status = 'pending') AS pending_reviews
-         ${from} ORDER BY ${ORDER[f.sort ?? "updated"]} LIMIT ? OFFSET ?`,
+         ${from} ORDER BY ${orderBy(f)} LIMIT ? OFFSET ?`,
       )
       .bind(...args, limit + 1, offset),
     ctx.db.prepare(`SELECT COUNT(*) AS n ${from}`).bind(...args),

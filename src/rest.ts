@@ -46,7 +46,15 @@ function coerceQuery(op: Operation, query: URLSearchParams): Record<string, unkn
       out[key] = raw;
       continue;
     }
-    const { type } = baseType(field);
+    const { type, schema } = baseType(field);
+    if (type === "union") {
+      // string | string[]: repeated params or a comma list become an array, a single value stays a string.
+      const options: any[] = (schema as any)._zod?.def?.options ?? [];
+      const takesArray = options.some((o) => o?._zod?.def?.type === "array");
+      const parts = values.flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean);
+      out[key] = takesArray && parts.length > 1 ? parts : raw;
+      continue;
+    }
     if (type === "number") out[key] = raw === "" ? undefined : Number(raw);
     else if (type === "boolean") out[key] = raw === "" || raw === "true" || raw === "1" ? true : raw === "false" || raw === "0" ? false : raw;
     else if (type === "array") out[key] = values.flatMap((v) => v.split(",")).filter(Boolean);

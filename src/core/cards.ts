@@ -1,5 +1,5 @@
 import type { Ctx } from "../context";
-import { badRequest, conflict, notFound } from "../lib/errors";
+import { ApiError, badRequest, conflict, notFound } from "../lib/errors";
 import { newId, nowIso, parseJson } from "../lib/util";
 import { getColumnRow } from "./columns";
 import { eventStatement } from "./events";
@@ -9,9 +9,9 @@ import { collectRefs } from "./history";
 import { dispatchCardTransition } from "./webhooks";
 
 /** Fire outbound webhooks for a card change; never lets a webhook problem fail the write. */
-async function afterCardEvent(ctx: Ctx, eventId: string, action: string, before: any | null, after: any) {
+async function afterCardEvent(ctx: Ctx, eventId: string, action: string, before: any | null, after: any, reviewStatus?: string) {
   try {
-    await dispatchCardTransition(ctx, { eventId, action, before, after });
+    await dispatchCardTransition(ctx, { eventId, action, before, after, reviewStatus });
   } catch (err) {
     console.error("webhook dispatch failed", err);
   }
@@ -142,7 +142,7 @@ export async function createCard(ctx: Ctx, input: CreateCardInput) {
         ctx.db.prepare(`INSERT INTO cards (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`).bind(...Object.values(row)),
         ev.stmt,
       ]);
-      await afterCardEvent(ctx, ev.id, "create", null, cardOut(row));
+      await afterCardEvent(ctx, ev.id, "create", null, cardOut(row), ev.reviewStatus);
       return getCard(ctx, row.id);
     } catch (err) {
       if (attempt < 2 && String(err).includes("UNIQUE")) continue; // card number race, retry
@@ -214,7 +214,7 @@ export async function writeCard(
   const pre = opts.pre ?? [];
   const res = await ctx.db.batch([...pre, update, ev.stmt]);
   if (res[pre.length].meta.changes === 0) throw conflict("Card was modified concurrently; fetch it again and retry");
-  await afterCardEvent(ctx, ev.id, opts.action, before, after);
+  await afterCardEvent(ctx, ev.id, opts.action, before, after, ev.reviewStatus);
   return ev.id;
 }
 
@@ -266,6 +266,36 @@ export async function updateCard(ctx: Ctx, input: UpdateCardInput) {
   }
   await writeCard(ctx, row, next, { action, reason: input.reason, pre });
   return getCard(ctx, row.id);
+}
+
+/**
+ * Add or remove labels as a set operation against the latest stored labels. Uses the card's version
+ * as compare-and-swap and retries on a concurrent edit, so two agents tagging the same card at once
+ * never lose each other's labels. Idempotent: adding a present label / removing an absent one is a
+ * no-op (no history event).
+ */
+export async function mutateLabels(ctx: Ctx, input: { card_id: string; labels: string[]; mode: "add" | "remove"; reason?: string }) {
+  const wanted = normLabels(input.labels);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const row = await getCardRow(ctx, input.card_id);
+    const current = parseJson<string[]>(row.labels, []);
+    const next =
+      input.mode === "add"
+        ? normLabels([...current, ...wanted])
+        : current.filter((l) => !wanted.some((w) => w.toLowerCase() === l.toLowerCase()));
+    if (JSON.stringify(next) === JSON.stringify(current)) return { ...(await getCard(ctx, row.id)), changed: false };
+    try {
+      await writeCard(ctx, row, { ...row, labels: JSON.stringify(next) }, {
+        action: "update",
+        reason: input.reason ?? `${input.mode === "add" ? "Added" : "Removed"} label(s): ${wanted.join(", ")}`,
+      });
+      return { ...(await getCard(ctx, row.id)), changed: true };
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "conflict" && attempt < 4) continue;
+      throw err;
+    }
+  }
+  throw conflict("Card kept changing; retry");
 }
 
 export async function moveCard(

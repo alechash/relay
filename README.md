@@ -116,9 +116,9 @@ Manage webhooks in Settings → Webhooks, or with the `*_webhook` operations. Ea
 | Meta | `GET /me` get_me · `GET /export` export_data |
 | Boards | `GET/POST /boards` · `GET/PATCH /boards/{id}` |
 | Columns | `POST /boards/{id}/columns` · `PATCH /columns/{id}` |
-| Search | `GET /search` search_cards (compact; text terms, labels with `label_mode` any/all, inclusive `due_after`/`due_before`, `status` = column name) |
+| Search | `GET /search` search_cards (compact; text terms, labels with `label_mode` any/all, inclusive `due_after`/`due_before`, `status` = column name or list, `sort_by` + `sort_direction` with stable ties). `list_cards` takes the same filters |
 | Cards | `GET/POST /cards` · `GET/PATCH /cards/{id}` · `POST /cards/{id}/move` · `GET /cards/{id}/history` · `POST /cards/batch` batch_create_cards · `POST /cards/batch-update` batch_update_cards (≤ 50 items, validated up front, `atomic` all-or-nothing by default, `idempotency_key`) |
-| Labels | `GET /labels` list_labels (counts + display colours) · `PATCH /labels/{name}` update_label (rename/merge, custom hue) |
+| Labels | `GET /labels` list_labels (counts + display colours) · `PATCH /labels/{name}` update_label (rename/merge, custom hue) · `POST/DELETE /cards/{id}/labels` add_card_labels / remove_card_labels (set operations, safe under concurrent edits) |
 | Comments | `GET/POST /cards/{id}/comments` · `DELETE /comments/{id}` |
 | History | `GET /events` · `GET /events/{id}` · `POST /events/{id}/revert` |
 | Sign-off | `GET /reviews` · `POST /reviews/approve` · `POST /reviews/reject` |

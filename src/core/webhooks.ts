@@ -222,7 +222,7 @@ async function activeOutbound(db: D1Database) {
  */
 export async function dispatchCardTransition(
   ctx: Ctx,
-  ev: { eventId: string; action: string; before: any | null; after: any },
+  ev: { eventId: string; action: string; before: any | null; after: any; reviewStatus?: string },
 ): Promise<void> {
   const entered = ev.after && (!ev.before || ev.before.column_id !== ev.after.column_id);
   if (!entered) return;
@@ -246,6 +246,12 @@ export async function dispatchCardTransition(
     event_id: ev.eventId,
     occurred_at: now,
     actor: { id: ctx.actor.id, name: ctx.actor.name, kind: ctx.actor.kind },
+    // Applied vs. proposed: every dispatched change is already applied; this says whether it still awaits sign-off.
+    review: {
+      status: ev.reviewStatus ?? "none",
+      bypass_review: ev.reviewStatus === "approved",
+      bypass_source: ev.reviewStatus === "approved" ? (ctx.skipReview ? "skip_review" : "board_policy") : null,
+    },
     board: { id: col.board_id, name: col.board_name },
     column: { id: col.id, name: col.name },
     from_column_id: ev.before?.column_id ?? null,

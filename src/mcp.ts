@@ -13,13 +13,24 @@ import { canAccess, jsonSchema, runOperation } from "./ops/run";
  */
 
 const SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const VERSION = "0.1.0";
+/**
+ * Server version changes whenever any tool's name or schema changes, so MCP clients that cache
+ * tool lists by server version pick up new tools after a deploy.
+ */
+const VERSION = (() => {
+  const sig = JSON.stringify(operations.map((o) => [o.name, o.access, jsonSchema(o.input)]));
+  let h = 2166136261;
+  for (let i = 0; i < sig.length; i++) h = Math.imul(h ^ sig.charCodeAt(i), 16777619);
+  return `1.${operations.length}.${(h >>> 0).toString(36)}`;
+})();
 
 const INSTRUCTIONS = `Relay is the user's personal task tracker: boards contain ordered columns, columns contain ordered cards.
 - Cards can be referenced by id (crd_…) or by number ("#42" or "42").
-- Start with list_boards / get_board to see the layout, list_cards to search.
+- Start with list_boards / get_board to see the layout; use search_cards to find cards across boards (text, labels with label_mode all|any, status = column name(s), due ranges).
+- For many cards at once use batch_create_cards / batch_update_cards (up to 50, validated up front, idempotency_key for safe retries).
+- To tag safely alongside other agents use add_card_labels / remove_card_labels rather than replacing labels.
 - Always pass a short "reason" on every change: it is stored in the history and shown to the user when they sign off.
-- If get_me says requires_review=true, your changes are applied immediately but queued for the user's sign-off; they may reject and revert them.
+- If get_me says requires_review=true, your changes are applied immediately but queued for the user's sign-off; they may reject and revert them. Only if get_me says can_skip_review=true may you pass skip_review: true (otherwise it is rejected).
 - Prefer move_card to change status, add_comment to log progress or findings on a task, and update_card for edits.
 - Nothing is ever hard-deleted: archive with update_card {archived: true}. Every change is in get_card_history / list_events.`;
 
