@@ -20,7 +20,7 @@ type ItemResult = { index: number; ok: true; card: any; client_ref?: string } | 
 const errOf = (e: unknown) =>
   e instanceof ApiError ? { code: e.code, message: e.message } : { code: "internal_error", message: "Unexpected error" };
 
-async function withIdempotency<T>(ctx: Ctx, key: string | undefined, run: () => Promise<T>): Promise<T> {
+export async function withIdempotency<T>(ctx: Ctx, key: string | undefined, run: () => Promise<T>): Promise<T> {
   if (!key) return run();
   const prior = await ctx.db
     .prepare(`SELECT response FROM idempotency_keys WHERE actor_id = ? AND key = ?`)

@@ -255,6 +255,16 @@ const MIGRATIONS: { id: number; name: string; statements: string[] }[] = [
       `ALTER TABLE tokens ADD COLUMN oauth_client_id TEXT`,
     ],
   },
+  {
+    id: 10,
+    name: "log_sources",
+    statements: [
+      `ALTER TABLE logs ADD COLUMN source TEXT`,
+      `ALTER TABLE logs ADD COLUMN external_id TEXT`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_logs_external ON logs(source, external_id) WHERE external_id IS NOT NULL`,
+      `CREATE INDEX IF NOT EXISTS idx_logs_time ON logs(occurred_at)`,
+    ],
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;

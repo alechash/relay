@@ -1043,6 +1043,84 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     assert.equal((await (await tok({ grant_type: "refresh_token", refresh_token: refreshed.refresh_token })).json()).error, "invalid_grant");
   });
 
+  test("#65 dedupe: near-duplicates refused, external ids upsert, idempotency keys replay", async () => {
+    const at = "2026-04-10T12:00:00Z";
+    const lunch = { name: "Turkey sandwich", calories: 520, protein_g: 32, occurred_at: at };
+    const first = await ok("POST", "/logs/food", { body: lunch });
+    assert.equal(first.status, "created");
+    const dup = await call("POST", "/logs/food", { body: { ...lunch, occurred_at: "2026-04-10T12:06:00Z" } });
+    assert.equal(dup.status, 409);
+    assert.equal(dup.data.error.details.duplicate_of.id, first.id);
+    assert.equal((await ok("POST", "/logs/food", { body: { ...lunch, occurred_at: "2026-04-10T12:06:00Z", allow_duplicate: true } })).status, "created");
+    assert.equal((await ok("POST", "/logs/food", { body: { ...lunch, occurred_at: "2026-04-10T13:00:00Z" } })).status, "created", "outside the 10 min window");
+    await ok("POST", "/logs/water", { body: { amount: 250, occurred_at: at } });
+    assert.equal((await ok("POST", "/logs/water", { body: { amount: 250, occurred_at: at } })).status, "created", "water is exempt");
+
+    const src = { kind: "metric", data: { name: "weight", value: 80.2, unit: "kg" }, date: "2026-04-10", source: "nori", external_id: "w-2026-04-10" };
+    const a = await ok("POST", "/logs", { body: src });
+    assert.equal(a.status, "created");
+    assert.equal((await ok("POST", "/logs", { body: src })).status, "unchanged");
+    const upd = await ok("POST", "/logs", { body: { ...src, data: { name: "weight", value: 80.0, unit: "kg" } } });
+    assert.equal(upd.status, "updated");
+    assert.equal(upd.id, a.id);
+    await ok("DELETE", `/logs/${a.id}`);
+    assert.equal((await ok("POST", "/logs", { body: src })).status, "kept_deleted", "a sync never resurrects a deleted entry");
+
+    const k1 = await ok("POST", "/logs/water", { body: { amount: 500, idempotency_key: "glass-1" } });
+    const k2 = await ok("POST", "/logs/water", { body: { amount: 500, idempotency_key: "glass-1" } });
+    assert.equal(k2.replayed, true);
+    assert.equal(k2.id, k1.id);
+  });
+
+  test("#68 bulk: batch_log is atomic and idempotent; CSV import maps kinds and re-imports cleanly", async () => {
+    const entries = [
+      { kind: "food", data: { items: [{ name: "Oats", calories: 300, protein_g: 10 }] }, date: "2026-05-01", external_id: "f1" },
+      { kind: "water", data: { amount_ml: 400 }, date: "2026-05-01", external_id: "w1" },
+      { kind: "metric", data: { name: "weight", value: 79.9 }, date: "2026-05-01", external_id: "m1" },
+    ];
+    const bad = await ok("POST", "/logs/batch", { body: { source: "sync", entries: [...entries, { kind: "food", data: { calories: -1 }, date: "2026-05-01" }] } });
+    assert.equal(bad.applied, false);
+    assert.equal(bad.counts.failed, 1);
+    assert.equal((await ok("GET", "/logs?date_from=2026-05-01&date_to=2026-05-01")).total, 0);
+    const dry = await ok("POST", "/logs/batch", { body: { source: "sync", entries, dry_run: true } });
+    assert.equal(dry.results[0].status, "would_be_created");
+    assert.equal((await ok("GET", "/logs?date_from=2026-05-01&date_to=2026-05-01")).total, 0);
+    const good = await ok("POST", "/logs/batch", { body: { source: "sync", entries } });
+    assert.deepEqual(good.counts, { created: 3, updated: 0, unchanged: 0, kept_deleted: 0, failed: 0 });
+    const again = await ok("POST", "/logs/batch", { body: { source: "sync", entries } });
+    assert.equal(again.counts.unchanged, 3);
+
+    const csv = [
+      "date,time,kind,title,calories,protein_g,amount,unit,value,name,habit,done,notes,tags",
+      "2026-05-02,08:15,food,Greek yogurt,150,20,,,,,,,breakfast,high-protein;dairy",
+      '2026-05-02,10:00,water,,,,16,oz,,,,,"from the ""big"" bottle",',
+      "2026-05-02,,metric,,,,,kg,79.5,weight,,,,",
+      "2026-05-02,,habit,,,,,,,,Stretch,yes,,",
+      "2026-05-02,,sleep,Slept ok,,,,,7.5,,,,,",
+    ].join("\n");
+    const preview = await ok("POST", "/logs/import", { body: { csv, dry_run: true } });
+    assert.equal(preview.results.length, 5);
+    assert.equal(preview.applied, false);
+    const imp = await ok("POST", "/logs/import", { body: { csv } });
+    assert.equal(imp.counts.created, 5);
+    const day = await ok("GET", "/logs?date_from=2026-05-02&date_to=2026-05-02&order=asc");
+    const by = Object.fromEntries(day.entries.map((e) => [e.kind, e]));
+    assert.equal(by.food.data.totals.protein_g, 20);
+    assert.deepEqual(by.food.tags, ["high-protein", "dairy"]);
+    assert.equal(by.water.data.amount_ml, 473);
+    assert.equal(by.water.notes, 'from the "big" bottle');
+    assert.equal(by.metric.data.value, 79.5);
+    assert.equal(by.habit.data.habit, "Stretch");
+    assert.equal(by.sleep.data.value, 7.5);
+    assert.equal(by.food.source, "csv");
+    assert.equal((await ok("POST", "/logs/import", { body: { csv } })).counts.unchanged, 5, "re-import is a no-op");
+    assert.equal((await call("POST", "/logs/import", { body: { csv: "kind\n" } })).status, 400);
+
+    const dump = await ok("GET", "/export");
+    assert.ok(dump.logs.some((l) => l.source === "csv"));
+    assert.ok(dump.log_settings);
+  });
+
   test("revoked tokens stop working", async () => {
     await ok("DELETE", `/tokens/${agentId}`);
     assert.equal((await call("GET", "/me", { token: agentToken })).status, 401);

@@ -197,6 +197,8 @@ export function logOut(r: any) {
     notes: r.notes as string,
     tags: parseJson<string[]>(r.tags, []),
     card_id: (r.card_id as string | null) ?? null,
+    source: (r.source as string | null) ?? null,
+    external_id: (r.external_id as string | null) ?? null,
     deleted: r.deleted_at != null,
     created_at: r.created_at as string,
     updated_at: r.updated_at as string,
@@ -222,20 +224,28 @@ function normTags(tags: string[] | undefined): string[] {
   return out.slice(0, 50);
 }
 
-async function resolveWhen(ctx: Ctx, input: { occurred_at?: string; date?: string }): Promise<{ occurred_at: string; local_date: string }> {
-  const tz = (await getLogSettings(ctx.db)).timezone ?? "UTC";
+/** Time zone for grouping into days; read once per request. */
+export async function logTz(ctx: Ctx): Promise<string> {
+  const c = ctx as Ctx & { _logTz?: string };
+  if (!c._logTz) c._logTz = (await getLogSettings(ctx.db)).timezone ?? "UTC";
+  return c._logTz;
+}
+
+function whenFor(tz: string, input: { occurred_at?: string; date?: string }): { occurred_at: string; local_date: string } {
+  if (input.date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(input.date)) throw new ApiError("validation_error", "date must be YYYY-MM-DD");
   if (input.occurred_at) {
     const t = Date.parse(input.occurred_at);
     if (Number.isNaN(t)) throw new ApiError("validation_error", "occurred_at must be an ISO 8601 timestamp");
     const iso = new Date(t).toISOString();
     return { occurred_at: iso, local_date: input.date ?? localDate(iso, tz) };
   }
-  if (input.date) {
-    // A date without a time: noon UTC keeps it on that calendar day almost everywhere; `date` is authoritative.
-    return { occurred_at: `${input.date}T12:00:00.000Z`, local_date: input.date };
-  }
+  if (input.date) return { occurred_at: `${input.date}T12:00:00.000Z`, local_date: input.date };
   const now = nowIso();
   return { occurred_at: now, local_date: localDate(now, tz) };
+}
+
+async function resolveWhen(ctx: Ctx, input: { occurred_at?: string; date?: string }): Promise<{ occurred_at: string; local_date: string }> {
+  return whenFor(await logTz(ctx), input);
 }
 
 // ---------------------------------------------------------------- writes
@@ -249,43 +259,245 @@ export interface LogInput {
   notes?: string;
   tags?: string[];
   card_id?: string | null;
+  /** Where the entry came from (e.g. "nori", "csv", "habit"). With external_id, makes writes upserts. */
+  source?: string;
+  /** Stable id in the source system: re-sending the same (source, external_id) updates instead of duplicating. */
+  external_id?: string;
   reason?: string;
 }
 
-export async function createLog(ctx: Ctx, input: LogInput) {
-  const kind = input.kind.trim().toLowerCase();
-  if (!KIND_RE.test(kind)) throw new ApiError("validation_error", "kind must be lowercase letters, digits or _ (e.g. food, workout, sleep)");
-  const data = normaliseData(kind, input.data);
-  const when = await resolveWhen(ctx, input);
-  const card = input.card_id ? await getCardRow(ctx, input.card_id) : null;
+export type LogStatus = "created" | "updated" | "unchanged" | "kept_deleted";
+const DUP_WINDOW_MS = 10 * 60 * 1000;
+
+interface Planned {
+  index: number;
+  ok: boolean;
+  status?: LogStatus;
+  entry?: ReturnType<typeof logOut>;
+  error?: { code: string; message: string; duplicate_of?: ReturnType<typeof logOut> };
+  stmts: D1PreparedStatement[];
+}
+
+/**
+ * Plans inserts/updates for many entries with a handful of queries, so single writes and bulk
+ * imports share one path and a whole import commits in one D1 batch (one transaction).
+ *
+ * Duplicate protection:
+ * - (source, external_id) makes a write an upsert: same content → "unchanged", different → "updated".
+ *   An entry the user deleted stays deleted ("kept_deleted"), so syncs never resurrect it.
+ * - Without external_id, an entry of the same kind with identical data within ±10 minutes of an
+ *   existing entry (or an earlier one in the same batch) is refused as a likely duplicate, e.g. two
+ *   agents logging the same lunch. Pass allow_duplicate to log it anyway. Water is exempt, since
+ *   repeated glasses are normal.
+ */
+async function planLogs(ctx: Ctx, inputs: LogInput[], opts: { allowDuplicate?: boolean } = {}): Promise<Planned[]> {
+  const tz = await logTz(ctx);
   const now = nowIso();
-  const row = {
-    id: newId("log"),
-    kind,
-    title: (input.title?.trim() || defaultTitle(kind, data)).slice(0, 300),
-    occurred_at: when.occurred_at,
-    local_date: when.local_date,
-    data: JSON.stringify(data),
-    notes: input.notes ?? "",
-    tags: JSON.stringify(normTags(input.tags)),
-    card_id: card?.id ?? null,
-    created_at: now,
-    updated_at: now,
-    created_by_id: ctx.actor.id,
-    created_by_name: ctx.actor.name,
-    created_by_kind: ctx.actor.kind,
-    updated_by_id: ctx.actor.id,
-    updated_by_name: ctx.actor.name,
-    updated_by_kind: ctx.actor.kind,
-    version: 1,
-    deleted_at: null,
+  const cardIds = new Map<string, string | null>();
+  for (const i of inputs) {
+    if (i.card_id && !cardIds.has(i.card_id)) {
+      try {
+        cardIds.set(i.card_id, (await getCardRow(ctx, i.card_id)).id);
+      } catch {
+        cardIds.set(i.card_id, null);
+      }
+    }
+  }
+
+  type Prep = { index: number; kind: string; data: any; when: { occurred_at: string; local_date: string }; title: string; source: string | null; external_id: string | null; card_id: string | null; input: LogInput };
+  const out: Planned[] = [];
+  const preps: Prep[] = [];
+  const seenExternal = new Set<string>();
+  inputs.forEach((input, index) => {
+    try {
+      const kind = String(input.kind ?? "").trim().toLowerCase();
+      if (!KIND_RE.test(kind)) throw new ApiError("validation_error", "kind must be lowercase letters, digits or _ (e.g. food, workout, sleep)");
+      const data = normaliseData(kind, input.data);
+      const when = whenFor(tz, input);
+      const card_id = input.card_id ? cardIds.get(input.card_id) ?? null : null;
+      if (input.card_id && !card_id) throw new ApiError("not_found", `Card '${input.card_id}' not found`);
+      const external_id = input.external_id?.trim() ? input.external_id.trim().slice(0, 200) : null;
+      const source = (input.source?.trim() || (external_id ? `actor:${ctx.actor.id}` : "")).slice(0, 64) || null;
+      if (external_id) {
+        const k = `${source}\u0000${external_id}`;
+        if (seenExternal.has(k)) throw new ApiError("validation_error", `external_id '${external_id}' appears twice in this batch`);
+        seenExternal.add(k);
+      }
+      preps.push({ index, kind, data, when, title: (input.title?.trim() || defaultTitle(kind, data)).slice(0, 300), source, external_id, card_id, input });
+      out[index] = { index, ok: true, stmts: [] };
+    } catch (e) {
+      out[index] = { index, ok: false, error: e instanceof ApiError ? { code: e.code, message: e.message } : { code: "internal_error", message: "Unexpected error" }, stmts: [] };
+    }
+  });
+  if (!preps.length) return out;
+
+  // Existing rows for any (source, external_id) pairs, grouped by source, chunked under D1's 100-parameter cap.
+  const existing = new Map<string, any>();
+  const bySource = new Map<string, string[]>();
+  for (const p of preps) if (p.external_id) bySource.set(p.source!, [...(bySource.get(p.source!) ?? []), p.external_id]);
+  const lookups: D1PreparedStatement[] = [];
+  for (const [src, ids] of bySource) {
+    for (let i = 0; i < ids.length; i += 90) {
+      const chunk = ids.slice(i, i + 90);
+      lookups.push(ctx.db.prepare(`SELECT * FROM logs WHERE source = ? AND external_id IN (${chunk.map(() => "?").join(",")})`).bind(src, ...chunk));
+    }
+  }
+  // Candidates for near-duplicate detection: one range query around all entries without an external id.
+  const loose = preps.filter((p) => !p.external_id && p.kind !== "water");
+  if (loose.length && !opts.allowDuplicate) {
+    const times = loose.map((p) => Date.parse(p.when.occurred_at));
+    lookups.push(
+      ctx.db
+        .prepare(`SELECT * FROM logs WHERE deleted_at IS NULL AND kind != 'water' AND occurred_at BETWEEN ? AND ? LIMIT 2000`)
+        .bind(new Date(Math.min(...times) - DUP_WINDOW_MS).toISOString(), new Date(Math.max(...times) + DUP_WINDOW_MS).toISOString()),
+    );
+  }
+  const results = lookups.length ? await ctx.db.batch(lookups) : [];
+  const nearRows: any[] = loose.length && !opts.allowDuplicate ? (results.pop()?.results as any[]) ?? [] : [];
+  for (const r of results) for (const row of r.results as any[]) existing.set(`${row.source}\u0000${row.external_id}`, row);
+
+  const recent: { kind: string; data: string; t: number; entry: any }[] = nearRows.map((r) => ({ kind: r.kind, data: r.data, t: Date.parse(r.occurred_at), entry: r }));
+  for (const p of preps) {
+    const dataJson = JSON.stringify(p.data);
+    const slot = out[p.index];
+    const ext = p.external_id ? existing.get(`${p.source}\u0000${p.external_id}`) : null;
+    if (ext) {
+      if (ext.deleted_at) {
+        Object.assign(slot, { status: "kept_deleted", entry: logOut(ext) });
+        continue;
+      }
+      const next = {
+        ...ext,
+        kind: p.kind,
+        title: p.title,
+        occurred_at: p.when.occurred_at,
+        local_date: p.when.local_date,
+        data: dataJson,
+        notes: p.input.notes ?? ext.notes,
+        tags: p.input.tags !== undefined ? JSON.stringify(normTags(p.input.tags)) : ext.tags,
+        card_id: p.input.card_id !== undefined ? p.card_id : ext.card_id,
+      };
+      const same = ["kind", "title", "occurred_at", "local_date", "data", "notes", "tags", "card_id"].every((k) => (next as any)[k] === ext[k]);
+      if (same) {
+        Object.assign(slot, { status: "unchanged", entry: logOut(ext) });
+        continue;
+      }
+      const updated = { ...next, updated_at: now, updated_by_id: ctx.actor.id, updated_by_name: ctx.actor.name, updated_by_kind: ctx.actor.kind, version: ext.version + 1 };
+      slot.stmts.push(
+        ctx.db
+          .prepare(
+            `UPDATE logs SET kind = ?, title = ?, occurred_at = ?, local_date = ?, data = ?, notes = ?, tags = ?, card_id = ?,
+               updated_at = ?, updated_by_id = ?, updated_by_name = ?, updated_by_kind = ?, version = version + 1 WHERE id = ? AND version = ?`,
+          )
+          .bind(updated.kind, updated.title, updated.occurred_at, updated.local_date, updated.data, updated.notes, updated.tags, updated.card_id, now, ctx.actor.id, ctx.actor.name, ctx.actor.kind, ext.id, ext.version),
+        eventStatement(ctx, { entityType: "log", entityId: ext.id, cardId: updated.card_id, action: "update", before: logOut(ext), after: logOut(updated), reason: p.input.reason ?? `Re-sent from ${p.source}` }, true).stmt,
+      );
+      Object.assign(slot, { status: "updated", entry: logOut(updated) });
+      continue;
+    }
+    if (!p.external_id && p.kind !== "water" && !opts.allowDuplicate) {
+      const t = Date.parse(p.when.occurred_at);
+      const dup = recent.find((r) => r.kind === p.kind && r.data === dataJson && Math.abs(r.t - t) <= DUP_WINDOW_MS);
+      if (dup) {
+        const d = logOut(dup.entry);
+        Object.assign(slot, {
+          ok: false,
+          error: {
+            code: "conflict",
+            message: `Looks like a duplicate of ${d.id} ("${d.title}", logged by ${d.created_by.name} at ${d.occurred_at}). Pass allow_duplicate: true to log it anyway.`,
+            duplicate_of: d,
+          },
+        });
+        continue;
+      }
+    }
+    const row = {
+      id: newId("log"),
+      kind: p.kind,
+      title: p.title,
+      occurred_at: p.when.occurred_at,
+      local_date: p.when.local_date,
+      data: dataJson,
+      notes: p.input.notes ?? "",
+      tags: JSON.stringify(normTags(p.input.tags)),
+      card_id: p.card_id,
+      source: p.source,
+      external_id: p.external_id,
+      created_at: now,
+      updated_at: now,
+      created_by_id: ctx.actor.id,
+      created_by_name: ctx.actor.name,
+      created_by_kind: ctx.actor.kind,
+      updated_by_id: ctx.actor.id,
+      updated_by_name: ctx.actor.name,
+      updated_by_kind: ctx.actor.kind,
+      version: 1,
+      deleted_at: null,
+    };
+    const keys = Object.keys(row);
+    slot.stmts.push(
+      ctx.db.prepare(`INSERT INTO logs (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`).bind(...Object.values(row)),
+      eventStatement(ctx, { entityType: "log", entityId: row.id, cardId: row.card_id, action: "create", after: logOut(row), reason: p.input.reason }).stmt,
+    );
+    Object.assign(slot, { status: "created", entry: logOut(row) });
+    recent.push({ kind: p.kind, data: dataJson, t: Date.parse(p.when.occurred_at), entry: row });
+  }
+  return out;
+}
+
+/** Single entry: creates, or upserts by (source, external_id). Throws 409 on a likely duplicate. */
+export async function createLog(ctx: Ctx, input: LogInput & { allow_duplicate?: boolean }) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const [plan] = await planLogs(ctx, [input], { allowDuplicate: input.allow_duplicate });
+    if (!plan.ok) {
+      const e = plan.error!;
+      throw new ApiError(e.code as any, e.message, e.duplicate_of ? { duplicate_of: e.duplicate_of } : undefined);
+    }
+    try {
+      if (plan.stmts.length) {
+        const res = await ctx.db.batch(plan.stmts);
+        if (plan.status === "updated" && res[0].meta.changes === 0) throw conflict("Log entry was modified concurrently; retry");
+      }
+      return { ...plan.entry!, status: plan.status! };
+    } catch (err) {
+      if (attempt === 0 && String(err).includes("UNIQUE")) continue; // concurrent first write of the same external id: retry as upsert
+      throw err;
+    }
+  }
+  throw conflict("Could not write log entry; retry");
+}
+
+export const MAX_LOG_BATCH = 200;
+
+/**
+ * Many entries in one call (imports, syncs, catch-up). Validated and planned together;
+ * atomic (default) writes nothing if any entry fails, otherwise valid entries are written.
+ * Either way all writes go in a single D1 batch, so they commit together.
+ */
+export async function batchLog(ctx: Ctx, input: { entries: LogInput[]; atomic?: boolean; allow_duplicate?: boolean; dry_run?: boolean; source?: string }) {
+  if (input.entries.length > MAX_LOG_BATCH) throw badRequest(`At most ${MAX_LOG_BATCH} entries per call`);
+  const entries = input.entries.map((e) => ({ ...e, source: e.source ?? input.source }));
+  const plans = await planLogs(ctx, entries, { allowDuplicate: input.allow_duplicate });
+  const atomic = input.atomic !== false;
+  const failed = plans.filter((p) => !p.ok).length;
+  const counts = { created: 0, updated: 0, unchanged: 0, kept_deleted: 0, failed };
+  const apply = !input.dry_run && !(atomic && failed);
+  if (apply) {
+    const stmts = plans.filter((p) => p.ok).flatMap((p) => p.stmts);
+    if (stmts.length) await ctx.db.batch(stmts);
+  }
+  for (const p of plans) if (p.ok) counts[p.status!]++;
+  return {
+    applied: apply,
+    dry_run: !!input.dry_run,
+    atomic,
+    counts,
+    results: plans.map((p) =>
+      p.ok
+        ? { index: p.index, ok: true, status: apply || p.status === "unchanged" || p.status === "kept_deleted" ? p.status : `would_be_${p.status}`, entry: p.entry }
+        : { index: p.index, ok: false, error: p.error },
+    ),
   };
-  const keys = Object.keys(row);
-  await ctx.db.batch([
-    ctx.db.prepare(`INSERT INTO logs (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`).bind(...Object.values(row)),
-    eventStatement(ctx, { entityType: "log", entityId: row.id, cardId: row.card_id, action: "create", after: logOut(row), reason: input.reason }).stmt,
-  ]);
-  return logOut(row);
 }
 
 async function writeLog(ctx: Ctx, row: any, next: any, action: string, reason?: string | null, extra: { revertOf?: string; reviewable?: boolean } = {}) {

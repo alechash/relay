@@ -17,7 +17,11 @@ import {
 import { createColumn, updateColumn } from "../core/columns";
 import { batchCreateCards, batchUpdateCards, MAX_BATCH } from "../core/batch";
 import { createWebhook, listDeliveries, listWebhooks, retryDelivery, updateWebhook } from "../core/webhooks";
+import { importLogs } from "../core/logimport";
+import { withIdempotency } from "../core/batch";
 import {
+  batchLog,
+  MAX_LOG_BATCH,
   createLog,
   deleteLog,
   exerciseHistory,
@@ -44,6 +48,15 @@ const date = z
   .regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD")
   .describe("Date as YYYY-MM-DD");
 const labels = z.array(z.string().min(1).max(64)).max(50);
+/** Options shared by every single-entry log tool (#65). */
+const logWriteOpts = {
+  idempotency_key: z.string().min(1).max(200).optional().describe("Retry-safe: a repeat with the same key returns the first result instead of logging twice"),
+  source: z.string().min(1).max(64).optional().describe("Where this came from, e.g. 'nori', 'apple_health'"),
+  external_id: z.string().min(1).max(200).optional().describe("Stable id in the source: re-sending the same (source, external_id) updates instead of duplicating"),
+  allow_duplicate: z.boolean().optional().describe("Log even if an identical entry exists within 10 minutes (otherwise 409 with duplicate_of)"),
+};
+const idem = <T>(ctx: any, key: string | undefined, run: () => Promise<T>) => withIdempotency(ctx, key ? `log:${key}` : undefined, run);
+
 const cardFilters = z.object({
   q: z.string().max(500).optional().describe("Text search: every term must appear in title or description"),
   board_id: z.string().optional(),
@@ -774,14 +787,15 @@ export const operations: Operation[] = [
       notes: z.string().max(10000).optional(),
       tags: z.array(z.string().min(1).max(64)).max(50).optional(),
       card_id: z.string().optional(),
+      ...logWriteOpts,
       reason,
     }),
     handler: (ctx, i: any) => {
-      const { meal, name, quantity, unit, items, micros, title, occurred_at, date: d, notes, tags, card_id, reason: r } = i;
+      const { meal, name, quantity, unit, items, micros, title, occurred_at, date: d, notes, tags, card_id, reason: r, idempotency_key, source, external_id, allow_duplicate } = i;
       const nutrients = Object.fromEntries(NUTRIENTS.filter((k) => i[k] !== undefined).map((k) => [k, i[k]]));
       if (!items?.length && !name) throw new ApiError("validation_error", "Provide items, or a name for a single item");
       const data = items?.length ? { meal, items, micros, ...nutrients } : { meal, items: [{ name, quantity, unit, micros, ...nutrients }] };
-      return createLog(ctx, { kind: "food", title, data, occurred_at, date: d, notes, tags, card_id, reason: r });
+      return idem(ctx, idempotency_key, () => createLog(ctx, { kind: "food", title, data, occurred_at, date: d, notes, tags, card_id, reason: r, source, external_id, allow_duplicate }));
     },
   }),
   op({
@@ -798,11 +812,14 @@ export const operations: Operation[] = [
       occurred_at: z.string().optional(),
       date: date.optional(),
       notes: z.string().max(10000).optional(),
+      ...logWriteOpts,
       reason,
     }),
     handler: (ctx, i) => {
       const factor = { ml: 1, l: 1000, oz: 29.5735, cup: 240 }[i.unit ?? "ml"];
-      return createLog(ctx, { kind: "water", data: { amount_ml: Math.round(i.amount * factor) }, occurred_at: i.occurred_at, date: i.date, notes: i.notes, reason: i.reason });
+      return idem(ctx, i.idempotency_key, () =>
+        createLog(ctx, { kind: "water", data: { amount_ml: Math.round(i.amount * factor) }, occurred_at: i.occurred_at, date: i.date, notes: i.notes, reason: i.reason, source: i.source, external_id: i.external_id, allow_duplicate: i.allow_duplicate }),
+      );
     },
   }),
   op({
@@ -827,11 +844,12 @@ export const operations: Operation[] = [
       notes: z.string().max(10000).optional(),
       tags: z.array(z.string().min(1).max(64)).max(50).optional(),
       card_id: z.string().optional(),
+      ...logWriteOpts,
       reason,
     }),
     handler: (ctx, i) => {
-      const { title, occurred_at, date: d, notes, tags, card_id, reason: r, ...data } = i;
-      return createLog(ctx, { kind: "workout", title, data, occurred_at, date: d, notes, tags, card_id, reason: r });
+      const { title, occurred_at, date: d, notes, tags, card_id, reason: r, idempotency_key, source, external_id, allow_duplicate, skip_review: _s, ...data } = i as any;
+      return idem(ctx, idempotency_key, () => createLog(ctx, { kind: "workout", title, data, occurred_at, date: d, notes, tags, card_id, reason: r, source, external_id, allow_duplicate }));
     },
   }),
   op({
@@ -855,9 +873,70 @@ export const operations: Operation[] = [
       notes: z.string().max(10000).optional(),
       tags: z.array(z.string().min(1).max(64)).max(50).optional(),
       card_id: z.string().optional().describe("Link to a card (id, number or #ref)"),
+      ...logWriteOpts,
       reason,
     }),
-    handler: (ctx, i) => createLog(ctx, i),
+    handler: (ctx, i) => idem(ctx, i.idempotency_key, () => createLog(ctx, i)),
+  }),
+  op({
+    name: "batch_log",
+    method: "POST",
+    path: "/logs/batch",
+    tag: "Life log",
+    summary: `Log up to ${MAX_LOG_BATCH} entries at once (imports, syncs, catch-up)`,
+    description:
+      "Each entry takes the same fields as log_entry (kind, title, data, occurred_at/date, notes, tags, card_id, source, external_id). All entries are validated and planned first, then written in a single transaction. " +
+      "atomic (default true): any invalid entry or likely duplicate means nothing is written. Per-entry status: created | updated | unchanged | kept_deleted (you deleted it, so a sync won't bring it back). " +
+      "For syncs from another app, set source + external_id so re-running never duplicates. dry_run previews without writing.",
+    access: "write",
+    input: z.object({
+      entries: z
+        .array(
+          z.object({
+            kind: z.string().min(1).max(32),
+            title: z.string().max(300).optional(),
+            data: z.record(z.string(), z.unknown()).optional(),
+            occurred_at: z.string().optional(),
+            date: date.optional(),
+            notes: z.string().max(10000).optional(),
+            tags: z.array(z.string().min(1).max(64)).max(50).optional(),
+            card_id: z.string().optional(),
+            source: z.string().min(1).max(64).optional(),
+            external_id: z.string().min(1).max(200).optional(),
+          }),
+        )
+        .min(1)
+        .max(MAX_LOG_BATCH),
+      source: z.string().min(1).max(64).optional().describe("Default source for entries"),
+      atomic: z.boolean().optional(),
+      allow_duplicate: z.boolean().optional(),
+      dry_run: z.boolean().optional(),
+      idempotency_key: z.string().min(1).max(200).optional(),
+      reason,
+    }),
+    handler: (ctx, i) => idem(ctx, i.idempotency_key, () => batchLog(ctx, { ...i, entries: i.entries.map((e) => ({ ...e, reason: i.reason })) })),
+  }),
+  op({
+    name: "import_logs",
+    method: "POST",
+    path: "/logs/import",
+    tag: "Life log",
+    summary: "Import life-log entries from CSV",
+    description:
+      "One row per entry. Columns: date, time or occurred_at, kind (or pass kind for the whole file), title, notes, tags (; separated), external_id, and per kind: " +
+      "food → calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g, sodium_mg, meal, quantity, unit; water → amount_ml or amount + unit; workout → type, duration_min, calories_burned, distance_km; " +
+      "habit → habit, done, value, unit; metric → name, value, unit; other kinds → remaining columns become data. Rows without external_id get one from their content, so importing a file twice changes nothing. " +
+      `Up to ${MAX_LOG_BATCH} rows per call; use dry_run to preview.`,
+    access: "write",
+    input: z.object({
+      csv: z.string().min(1).max(1_000_000),
+      kind: z.string().max(32).optional(),
+      source: z.string().min(1).max(64).optional().describe("Default 'csv'"),
+      dry_run: z.boolean().optional(),
+      atomic: z.boolean().optional(),
+      allow_duplicate: z.boolean().optional(),
+    }),
+    handler: (ctx, i) => importLogs(ctx, i),
   }),
   op({
     name: "list_logs",
@@ -1010,7 +1089,7 @@ export const operations: Operation[] = [
     path: "/export",
     tag: "Meta",
     summary: "Export everything as JSON",
-    description: "Boards, columns, cards (incl. archived) and comments. Pass include_events=true for the full history log too.",
+    description: "Boards, columns, cards (incl. archived), comments, the life log and its settings. Pass include_events=true for the full history log too.",
     access: "human",
     input: z.object({ include_events: z.boolean().optional() }),
     handler: async (ctx, i) => {
@@ -1020,9 +1099,12 @@ export const operations: Operation[] = [
         q(`SELECT * FROM columns ORDER BY board_id, position`),
         q(`SELECT * FROM cards ORDER BY number`),
         q(`SELECT * FROM comments ORDER BY created_at`),
+        q(`SELECT * FROM logs ORDER BY occurred_at`),
       ];
       if (i.include_events) stmts.push(q(`SELECT * FROM events ORDER BY seq`));
-      const [b, c, k, m, e] = await ctx.db.batch(stmts);
+      const [b, c, k, m, l, e] = await ctx.db.batch(stmts);
+      const { logOut } = await import("../core/logs");
+      const logSettings = await getLogSettings(ctx.db);
       const s = await import("../core/serialize");
       return {
         exported_at: new Date().toISOString(),
@@ -1031,6 +1113,8 @@ export const operations: Operation[] = [
         columns: c.results.map(s.columnOut),
         cards: k.results.map(s.cardOut),
         comments: m.results.map(s.commentOut),
+        logs: l.results.map(logOut),
+        log_settings: logSettings,
         ...(e ? { events: e.results.map(s.eventOut) } : {}),
       };
     },

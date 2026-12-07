@@ -1688,13 +1688,18 @@ async function showLog() {
 
   // ---- quick add
   const addBox = h("div", {});
-  const post = async (path, body) => {
+  const post = async (path, body, allow = false) => {
     try {
       // Today: let the server stamp the real time; other days: file it under that day.
-      await api("POST", path, date === todayLocal() ? body : { ...body, date });
+      await api("POST", path, { ...(date === todayLocal() ? body : { ...body, date }), ...(allow ? { allow_duplicate: true } : {}) });
       toast("Logged");
       reload();
     } catch (err) {
+      if (err.status === 409 && err.details?.duplicate_of && !allow) {
+        const d = err.details.duplicate_of;
+        if (await confirmDialog(`This matches “${d.title}”, logged by ${d.created_by.name} at ${new Date(d.occurred_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}. Log it again anyway?`, "Log again", false)) return post(path, body, true);
+        return;
+      }
       fail(err);
     }
   };
@@ -1767,6 +1772,54 @@ async function showLog() {
   };
   renderAdd();
 
+  // ---- edit an entry (kind-aware fields; free-form kinds edit their data as JSON)
+  const editEntry = async (e) => {
+    const x = e.data || {};
+    const base = [
+      { name: "title", label: "Title", value: e.title },
+      { name: "date", label: "Day", type: "date", value: e.date },
+    ];
+    const n = (v) => (v === undefined || v === null ? "" : v);
+    let extra = [];
+    if (e.kind === "food") extra = [["calories", "Calories"], ["protein_g", "Protein g"], ["carbs_g", "Carbs g"], ["fat_g", "Fat g"]].map(([k, l]) => ({ name: k, label: l, type: "number", value: n(x.totals?.[k]) }));
+    else if (e.kind === "water") extra = [{ name: "amount_ml", label: "Amount (ml)", type: "number", value: n(x.amount_ml) }];
+    else if (e.kind === "metric") extra = [{ name: "value", label: `Value${x.unit ? ` (${x.unit})` : ""}`, type: "number", value: n(x.value) }];
+    else if (e.kind === "habit") extra = [{ name: "done", label: "Done", type: "checkbox", value: x.done !== false }, { name: "value", label: "Value", type: "number", value: n(x.value) }];
+    else if (e.kind === "workout") extra = [{ name: "duration_min", label: "Minutes", type: "number", value: n(x.duration_min) }];
+    else extra = [{ name: "json", label: "Data (JSON)", type: "textarea", value: JSON.stringify(x, null, 2) }];
+    const v = await dialog({ title: `Edit ${e.kind}`, fields: [...base, ...extra, { name: "notes", label: "Notes", type: "textarea", value: e.notes }] });
+    if (!v) return;
+    const num = (s) => (s === "" || s === undefined ? undefined : Number(s));
+    let data;
+    if (e.kind === "food") {
+      const { totals, ...rest } = x;
+      data = { ...rest };
+      for (const k of ["calories", "protein_g", "carbs_g", "fat_g"]) {
+        if (num(v[k]) !== undefined) data[k] = num(v[k]);
+        else delete data[k];
+      }
+    } else if (e.kind === "water") data = { amount_ml: num(v.amount_ml) ?? x.amount_ml };
+    else if (e.kind === "metric") data = { ...x, value: num(v.value) ?? x.value };
+    else if (e.kind === "habit") data = { ...x, done: v.done, value: num(v.value) };
+    else if (e.kind === "workout") {
+      const { volume_kg, set_count, ...rest } = x;
+      data = { ...rest, duration_min: num(v.duration_min) };
+    } else {
+      try {
+        data = JSON.parse(v.json || "{}");
+      } catch {
+        return toast("Data must be valid JSON", { error: true });
+      }
+    }
+    try {
+      await api("PATCH", `/logs/${e.id}`, { title: v.title, notes: v.notes, data, ...(v.date && v.date !== e.date ? { date: v.date } : {}), expected_version: e.version });
+      toast("Saved");
+      reload();
+    } catch (err) {
+      fail(err);
+    }
+  };
+
   // ---- entries
   const describeEntry = (e) => {
     const x = e.data || {};
@@ -1785,7 +1838,7 @@ async function showLog() {
       h("span", { class: "muted small" }, describeEntry(e)),
       h("span", { class: "faint xs" }, new Date(e.occurred_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })),
       e.created_by.kind === "agent" ? actorBadge(e.created_by) : null,
-      h("div", { class: "actions" }, h("button", { class: "btn btn-sm btn-ghost", "aria-label": `Delete ${e.title}`, onclick: async () => { try { await api("DELETE", `/logs/${e.id}`); toast("Deleted", { action: { label: "Undo", run: async () => { await api("DELETE", `/logs/${e.id}?restore=true`); reload(); } } }); reload(); } catch (err) { fail(err); } } }, "Delete")),
+      h("div", { class: "actions" }, h("button", { class: "btn btn-sm btn-ghost", "aria-label": `Edit ${e.title}`, onclick: () => editEntry(e) }, "Edit"), h("button", { class: "btn btn-sm btn-ghost", "aria-label": `Delete ${e.title}`, onclick: async () => { try { await api("DELETE", `/logs/${e.id}`); toast("Deleted", { action: { label: "Undo", run: async () => { await api("DELETE", `/logs/${e.id}?restore=true`); reload(); } } }); reload(); } catch (err) { fail(err); } } }, "Delete")),
     );
 
   // ---- settings
