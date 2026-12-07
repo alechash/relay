@@ -67,6 +67,8 @@ claude mcp add --transport http relay https://<your-worker>/mcp \
   --header "Authorization: Bearer rly_…"
 ```
 
+**claude.ai / Claude Desktop connectors (OAuth):** add a custom connector with the URL `https://<your-worker>/mcp`. Relay signs the app in with OAuth 2.1 (dynamic client registration, PKCE). On the consent page you choose whether it's an agent (sign-off required) or a human app, and read or write access. Approving mints a normal Relay token named "<app> (OAuth)". It shows up in Settings → Tokens, where you can revoke it.
+
 **Other MCP clients** (Streamable HTTP):
 
 ```json
@@ -169,5 +171,4 @@ To add a feature, add an operation in `src/ops/index.ts`. It shows up in REST, M
 ## Notes and limits
 
 - Single owner. Additional "people" are just human tokens.
-- Remote MCP clients that require OAuth (for example claude.ai custom connectors) aren't supported yet. Use clients that can send an `Authorization` header (Claude Code, Cursor, and most others), or put a bridge such as `mcp-remote` in front.
 - Real-time updates are polling-based (the UI checks for new activity every 10 seconds).

@@ -1,4 +1,5 @@
 import { authenticate } from "./auth";
+import { resourceMetadataUrl } from "./oauth";
 import type { Ctx } from "./context";
 import type { Env } from "./env";
 import { ApiError } from "./lib/errors";
@@ -154,7 +155,7 @@ export async function handleMcp(req: Request, env: Env, exec: ExecutionContext):
     const e = err instanceof ApiError ? err : new ApiError("unauthorized", "Unauthorized");
     return new Response(JSON.stringify(rpcError(null, -32001, e.message)), {
       status: e.status,
-      headers: { ...cors, "Content-Type": "application/json", "WWW-Authenticate": 'Bearer realm="relay"' },
+      headers: { ...cors, "Content-Type": "application/json", "WWW-Authenticate": `Bearer realm="relay", resource_metadata="${resourceMetadataUrl(new URL(req.url).origin)}"` },
     });
   }
   if (auth.cookie) {

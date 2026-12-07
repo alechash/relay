@@ -1,7 +1,7 @@
 // End-to-end tests against a real local Worker (wrangler dev + local D1).
 // Run with: npm test
 import { spawn } from "node:child_process";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -936,6 +936,111 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
       rmSync(dir, { recursive: true, force: true });
       await ok("DELETE", `/tokens/${tok.id}`);
     }
+  });
+
+  test("#56 OAuth: discovery, registration, consent, PKCE, MCP access, refresh rotation, revocation", async () => {
+    // discovery from an unauthenticated MCP call
+    const unauth = await fetch(`${BASE}/mcp`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    assert.equal(unauth.status, 401);
+    const wa = unauth.headers.get("www-authenticate");
+    assert.match(wa, /resource_metadata="http:\/\/127\.0\.0\.1:\d+\/\.well-known\/oauth-protected-resource"/);
+    const prm = await (await fetch(`${BASE}/.well-known/oauth-protected-resource`)).json();
+    assert.equal(prm.resource, `${BASE}/mcp`);
+    const asm = await (await fetch(`${prm.authorization_servers[0]}/.well-known/oauth-authorization-server`)).json();
+    assert.deepEqual(asm.code_challenge_methods_supported, ["S256"]);
+
+    // registration
+    const bad = await fetch(asm.registration_endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ redirect_uris: ["http://evil.example/cb"] }) });
+    assert.equal(bad.status, 400);
+    const reg = await (
+      await fetch(asm.registration_endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://claude.ai/api/mcp/auth_callback"] }) })
+    ).json();
+    assert.ok(reg.client_id.startsWith("oac_"));
+
+    const verifier = randomBytes(32).toString("base64url");
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const q = new URLSearchParams({ response_type: "code", client_id: reg.client_id, redirect_uri: "https://claude.ai/api/mcp/auth_callback", state: "xyz", code_challenge: challenge, code_challenge_method: "S256", scope: "relay" });
+
+    // wrong redirect never redirects; missing PKCE redirects with an error
+    const wrong = await fetch(`${asm.authorization_endpoint}?${new URLSearchParams({ ...Object.fromEntries(q), redirect_uri: "https://evil.example/cb" })}`, { redirect: "manual" });
+    assert.equal(wrong.status, 200);
+    assert.match(await wrong.text(), /doesn(&#39;|')t match/);
+    const nopkce = await fetch(`${asm.authorization_endpoint}?${new URLSearchParams({ ...Object.fromEntries(q), code_challenge: "" })}`, { redirect: "manual" });
+    assert.equal(nopkce.status, 302);
+    assert.match(nopkce.headers.get("location"), /error=invalid_request/);
+
+    // consent page (not signed in → asks for the admin token after a one-time same-site reload)
+    const first = await fetch(`${asm.authorization_endpoint}?${q}`, { redirect: "manual" });
+    assert.match(await first.text(), /location\.replace/);
+    const consent = await fetch(`${asm.authorization_endpoint}?${q}&_r=1`, { redirect: "manual" });
+    const html = await consent.text();
+    assert.equal(consent.headers.get("x-frame-options"), "DENY");
+    assert.match(html, /name="admin_token"/);
+    const form = new URLSearchParams();
+    for (const m of html.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)) form.set(m[1], m[2].replace(/&amp;/g, "&").replace(/&quot;/g, '"'));
+    form.set("name", "Claude.ai");
+    form.set("kind", "agent");
+    form.set("access", "write");
+
+    const tampered = new URLSearchParams(form);
+    tampered.set("redirect_uri", "https://claude.ai/api/mcp/auth_callback?x=1");
+    tampered.set("decision", "approve");
+    tampered.set("admin_token", ADMIN);
+    assert.match(await (await fetch(asm.authorization_endpoint, { method: "POST", body: tampered, redirect: "manual" })).text(), /modified/);
+
+    const wrongPw = new URLSearchParams(form);
+    wrongPw.set("decision", "approve");
+    wrongPw.set("admin_token", "nope");
+    assert.match(await (await fetch(asm.authorization_endpoint, { method: "POST", body: wrongPw, redirect: "manual" })).text(), /didn(&#39;|')t work/);
+
+    const approve = new URLSearchParams(form);
+    approve.set("decision", "approve");
+    approve.set("admin_token", ADMIN);
+    const back = await fetch(asm.authorization_endpoint, { method: "POST", body: approve, redirect: "manual" });
+    assert.equal(back.status, 302);
+    const loc = new URL(back.headers.get("location"));
+    assert.equal(loc.origin + loc.pathname, "https://claude.ai/api/mcp/auth_callback");
+    assert.equal(loc.searchParams.get("state"), "xyz");
+    const code = loc.searchParams.get("code");
+
+    const tok = (body) => fetch(asm.token_endpoint, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(body) });
+    assert.equal((await (await tok({ grant_type: "authorization_code", code, code_verifier: "wrong-verifier-wrong-verifier-wrong", client_id: reg.client_id })).json()).error, "invalid_grant");
+    // a failed attempt burns the code (single use)
+    assert.equal((await tok({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: reg.client_id })).status, 400);
+
+    // full successful round with a fresh code, via an owner session this time (no admin token field)
+    const login = await call("POST", "/auth/login", { token: null, body: { token: ADMIN } });
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    const html2 = await (await fetch(`${asm.authorization_endpoint}?${q}`, { headers: { Cookie: cookie } })).text();
+    assert.doesNotMatch(html2, /name="admin_token"/);
+    const form2 = new URLSearchParams();
+    for (const m of html2.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)) form2.set(m[1], m[2].replace(/&amp;/g, "&"));
+    form2.set("decision", "approve");
+    form2.set("kind", "agent");
+    form2.set("access", "write");
+    form2.set("name", "Claude.ai");
+    const back2 = await fetch(asm.authorization_endpoint, { method: "POST", body: form2, headers: { Cookie: cookie }, redirect: "manual" });
+    const code2 = new URL(back2.headers.get("location")).searchParams.get("code");
+    const issued = await (await tok({ grant_type: "authorization_code", code: code2, code_verifier: verifier, client_id: reg.client_id, redirect_uri: "https://claude.ai/api/mcp/auth_callback" })).json();
+    assert.ok(issued.access_token.startsWith("rly_"));
+    assert.ok(issued.refresh_token);
+
+    const init = await mcp(issued.access_token, { jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "claude-ai" } } });
+    assert.equal(init.status, 200);
+    const me = await ok("GET", "/me", { token: issued.access_token });
+    assert.equal(me.actor.name, "Claude.ai (OAuth)");
+    assert.equal(me.requires_review, true);
+
+    const refreshed = await (await tok({ grant_type: "refresh_token", refresh_token: issued.refresh_token, client_id: reg.client_id })).json();
+    assert.ok(refreshed.access_token && refreshed.access_token !== issued.access_token);
+    assert.equal((await call("GET", "/me", { token: issued.access_token })).status, 401, "old access token retired on rotation");
+    assert.equal((await ok("GET", "/me", { token: refreshed.access_token })).actor.name, "Claude.ai (OAuth)");
+    assert.equal((await tok({ grant_type: "refresh_token", refresh_token: issued.refresh_token })).status, 400, "refresh tokens are single use");
+
+    // revoking in Relay ends it: refresh fails
+    const t = (await ok("GET", "/tokens")).tokens.find((x) => x.name === "Claude.ai (OAuth)");
+    await ok("DELETE", `/tokens/${t.id}`);
+    assert.equal((await (await tok({ grant_type: "refresh_token", refresh_token: refreshed.refresh_token })).json()).error, "invalid_grant");
   });
 
   test("revoked tokens stop working", async () => {

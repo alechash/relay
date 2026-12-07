@@ -6,6 +6,7 @@ import { handleMcp } from "./mcp";
 import { API_PREFIX, errorResponse, handleApi, json } from "./rest";
 import { buildOpenApi } from "./openapi";
 import { handleHook, runScheduled } from "./core/webhooks";
+import { handleOAuth } from "./oauth";
 
 export default {
   async fetch(req: Request, env: Env, exec: ExecutionContext): Promise<Response> {
@@ -23,6 +24,17 @@ export default {
     }
     if (p === "/docs") return new Response(renderDocs(url.origin), { headers: { "Content-Type": "text/html; charset=utf-8" } });
     if (p === "/openapi.json") return json(buildOpenApi(url.origin));
+
+    if (p.startsWith("/oauth/") || p.startsWith("/.well-known/oauth-")) {
+      try {
+        await ensureSchema(env.DB);
+        const res = await handleOAuth(req, env, exec);
+        if (res) return res;
+      } catch (err) {
+        return errorResponse(err);
+      }
+      return new Response("Not found", { status: 404 });
+    }
 
     const hook = /^\/hooks\/([A-Za-z0-9_]+)\/?$/.exec(p);
     if (hook) {

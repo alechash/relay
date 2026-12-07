@@ -361,6 +361,9 @@ export async function runScheduled(env: Env): Promise<void> {
   await db.batch([
     db.prepare(`DELETE FROM webhook_deliveries WHERE created_at < ? AND status IN ('delivered', 'processed', 'ignored', 'duplicate')`).bind(monthAgo),
     db.prepare(`DELETE FROM idempotency_keys WHERE created_at < ?`).bind(weekAgo),
+    db.prepare(`DELETE FROM oauth_codes WHERE expires_at < ?`).bind(nowIso()),
+    // Registrations that never completed a connection
+    db.prepare(`DELETE FROM oauth_clients WHERE created_at < ? AND id NOT IN (SELECT DISTINCT client_id FROM oauth_refresh_tokens)`).bind(weekAgo),
   ]);
 }
 
