@@ -27,6 +27,8 @@ export async function runOperation(ctx: Ctx, op: Operation, raw: unknown): Promi
   if (op.access === "write" && ctx.actor.requiresReview && !ctx.autoApprove) {
     const { results } = await ctx.db.prepare(`SELECT id, agent_auto_approve FROM boards WHERE agent_auto_approve != '[]'`).all<any>();
     ctx.autoApprove = new Map(results.map((r) => [r.id as string, JSON.parse(r.agent_auto_approve)]));
+    const logSettings = await ctx.db.prepare(`SELECT value FROM settings WHERE key = 'log_settings'`).first<{ value: string }>();
+    ctx.logAutoApprove = !!(logSettings && JSON.parse(logSettings.value).agent_auto_approve);
   }
   if (!parsed.success) {
     throw new ApiError(

@@ -724,6 +724,116 @@ describe("relay", () => {
     assert.match(init.data.result.serverInfo.version, /^1\.\d+\.[0-9a-z]+$/);
   });
 
+  test("#61 life log: typed kinds, totals, time zone days, summary vs targets", async () => {
+    await ok("PATCH", "/logs/settings", { body: { timezone: "America/New_York", targets: { calories: 2000, protein_g: 150, water_ml: 2500 } } });
+    assert.equal((await call("PATCH", "/logs/settings", { body: { timezone: "Mars/Olympus" } })).status, 400);
+
+    // 02:00 UTC on Mar 2 is still Mar 1 in New York
+    const food = await ok("POST", "/logs/food", {
+      body: {
+        meal: "dinner",
+        occurred_at: "2026-03-02T02:00:00Z",
+        items: [
+          { name: "Chicken burrito", calories: 800, protein_g: 45, carbs_g: 80, fat_g: 30, micros: { iron_mg: 4 } },
+          { name: "Soda", calories: 150, carbs_g: 39, sugar_g: 39 },
+        ],
+      },
+    });
+    assert.equal(food.kind, "food");
+    assert.equal(food.date, "2026-03-01");
+    assert.equal(food.title, "Chicken burrito, Soda");
+    assert.equal(food.data.totals.calories, 950);
+    assert.equal(food.data.totals.carbs_g, 119);
+    assert.equal(food.data.totals.micros.iron_mg, 4);
+
+    await ok("POST", "/logs/food", { body: { name: "Greek yogurt", calories: 150, protein_g: 20, date: "2026-03-01" } });
+    await ok("POST", "/logs/water", { body: { amount: 16, unit: "oz", date: "2026-03-01" } });
+    await ok("POST", "/logs/water", { body: { amount: 1, unit: "l", date: "2026-03-01" } });
+    const wo = await ok("POST", "/logs/workout", {
+      body: {
+        type: "strength",
+        duration_min: 50,
+        date: "2026-03-01",
+        exercises: [
+          { name: "Bench press", sets: [{ reps: 8, weight: 60 }, { reps: 8, weight: 60 }, { reps: 6, weight: 65 }] },
+          { name: "Row", sets: [{ reps: 10, weight: 100, unit: "lb" }] },
+        ],
+      },
+    });
+    assert.equal(wo.data.set_count, 4);
+    assert.equal(wo.data.exercises[1].sets[0].weight_kg, 45.36);
+    assert.equal(wo.data.volume_kg, 60 * 8 * 2 + 65 * 6 + 453.6);
+    await ok("POST", "/logs", { body: { kind: "habit", data: { habit: "Meditate" }, date: "2026-03-01" } });
+    await ok("POST", "/logs", { body: { kind: "metric", data: { name: "weight", value: 81.4, unit: "kg" }, date: "2026-03-01" } });
+    const sleep = await ok("POST", "/logs", { body: { kind: "sleep", data: { hours: 7.5, quality: "good" }, date: "2026-03-01" } });
+    assert.equal(sleep.title, "Sleep");
+    assert.equal((await call("POST", "/logs", { body: { kind: "food", data: { calories: -5 } } })).status, 422);
+    assert.equal((await call("POST", "/logs", { body: { kind: "Bad Kind!" } })).status, 422);
+    assert.equal((await call("POST", "/logs/food", { body: { calories: 100 } })).status, 422);
+
+    const day = await ok("GET", "/logs/summary?date=2026-03-01");
+    const d = day.days[0];
+    assert.equal(day.timezone, "America/New_York");
+    assert.equal(d.nutrition.calories, 1100);
+    assert.equal(d.nutrition.protein_g, 65);
+    assert.equal(d.water_ml, 473 + 1000);
+    assert.equal(d.workouts.count, 1);
+    assert.equal(d.workouts.minutes, 50);
+    assert.deepEqual(d.habits, [{ habit: "Meditate", done: true }]);
+    assert.equal(d.other.sleep, 1);
+    assert.deepEqual(day.progress.calories, { target: 2000, value: 1100, pct: 55 });
+    assert.equal(day.latest_metrics.weight.value, 81.4);
+
+    const week = await ok("GET", "/logs/summary?date_from=2026-02-24&date_to=2026-03-02");
+    assert.equal(week.days.length, 7);
+    assert.equal(week.totals.workouts, 1);
+    assert.equal(week.averages.calories, 1100, "averaged over days with food logged");
+
+    const list = await ok("GET", "/logs?kind=water,food&date_from=2026-03-01&date_to=2026-03-01&order=asc");
+    assert.equal(list.total, 4);
+    assert.equal((await ok("GET", "/logs?q=burrito")).entries[0].id, food.id);
+
+    await ok("POST", "/logs/workout", { body: { date: "2026-03-03", exercises: [{ name: "bench press", sets: [{ reps: 5, weight: 70 }] }] } });
+    const hist = await ok("GET", "/logs/exercises/history?exercise=Bench%20Press");
+    assert.equal(hist.sessions.length, 2);
+    assert.equal(hist.heaviest_set.weight_kg, 70);
+    assert.equal(hist.best_est_1rm_kg.value, Math.round(70 * (1 + 5 / 30) * 10) / 10);
+    assert.equal(hist.best_est_1rm_kg.date, "2026-03-03");
+  });
+
+  test("#61 life log: agent entries go through sign-off, revert, linking and the human-only policy", async () => {
+    const bot = await ok("POST", "/tokens", { body: { name: "Food bot", kind: "agent" } });
+    const card = await ok("POST", "/cards", { body: { board_id: board.id, title: "Cut to 80kg" } });
+    const e = await ok("POST", "/logs/food", { token: bot.token, body: { name: "Apple", calories: 95, card_id: card.ref } });
+    assert.equal(e.card_id, card.id);
+    const pending = (await ok("GET", "/reviews")).events.find((x) => x.entity_id === e.id);
+    assert.equal(pending.review.status, "pending");
+    assert.ok((await ok("GET", `/cards/${card.id}/history`)).events.some((x) => x.entity_type === "log"), "linked logs appear in the card's history");
+
+    const upd = await ok("PATCH", `/logs/${e.id}`, { token: bot.token, body: { data: { items: [{ name: "Apple", calories: 120 }] } } });
+    assert.equal(upd.data.totals.calories, 120);
+    const r = await ok("POST", "/reviews/reject", { body: { event_ids: [(await ok("GET", `/events?entity_id=${e.id}&limit=1`)).events[0].id] } });
+    assert.equal(r.revert_errors.length, 0);
+    assert.equal((await ok("GET", `/logs/${e.id}`)).data.totals.calories, 95);
+
+    await ok("DELETE", `/logs/${e.id}`);
+    assert.ok(!(await ok("GET", "/logs?q=Apple")).entries.length);
+    await ok("DELETE", `/logs/${e.id}?restore=true`);
+    assert.equal((await ok("GET", "/logs?q=Apple")).entries.length, 1);
+
+    assert.equal((await call("PATCH", "/logs/settings", { token: bot.token, body: { agent_auto_approve: true } })).status, 403);
+    await ok("PATCH", "/logs/settings", { token: bot.token, body: { targets: { fiber_g: 30 } } });
+    await ok("PATCH", "/logs/settings", { body: { agent_auto_approve: true } });
+    const auto = await ok("POST", "/logs/water", { token: bot.token, body: { amount: 250 } });
+    const ev = (await ok("GET", `/events?entity_id=${auto.id}`)).events[0];
+    assert.equal(ev.review.status, "approved");
+    assert.equal(ev.review.reviewed_by.name, "Log policy");
+    const s = await ok("GET", "/logs/settings");
+    assert.equal(s.targets.fiber_g, 30);
+    assert.equal(s.agent_auto_approve, true);
+    await ok("DELETE", `/tokens/${bot.id}`);
+  });
+
   test("revoked tokens stop working", async () => {
     await ok("DELETE", `/tokens/${agentId}`);
     assert.equal((await call("GET", "/me", { token: agentToken })).status, 401);

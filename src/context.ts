@@ -36,6 +36,8 @@ export interface Ctx {
   skipReview?: boolean;
   /** Board id → agent auto-approve policy, loaded per request for actors that require review. */
   autoApprove?: Map<string, AutoApproveAction[]>;
+  /** Log settings: agent log entries skip sign-off. */
+  logAutoApprove?: boolean;
 }
 
 export const isHuman = (a: Actor) => a.kind === "owner" || a.kind === "human";

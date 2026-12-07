@@ -92,7 +92,7 @@ export function buildOpenApi(origin: string) {
         },
       },
     },
-    tags: ["Meta", "Boards", "Columns", "Cards", "Labels", "Comments", "History", "Sign-off", "Tokens", "Webhooks"].map((name) => ({ name })),
+    tags: ["Meta", "Boards", "Columns", "Cards", "Labels", "Life log", "Comments", "History", "Sign-off", "Tokens", "Webhooks"].map((name) => ({ name })),
     paths,
   };
 }

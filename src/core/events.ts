@@ -1,7 +1,7 @@
 import type { AutoApproveAction, Ctx } from "../context";
 import { newId, nowIso } from "../lib/util";
 
-export type EntityType = "board" | "column" | "card" | "comment" | "token";
+export type EntityType = "board" | "column" | "card" | "comment" | "token" | "log";
 
 export interface EventInput {
   entityType: EntityType;
@@ -60,6 +60,9 @@ function policyActionsFor(e: EventInput): AutoApproveAction[] {
 function autoApproval(ctx: Ctx, e: EventInput): { by: string; byName: string; note: string } | null {
   if (ctx.skipReview) {
     return { by: "policy:skip_review", byName: "skip_review", note: `Auto-approved: ${ctx.actor.name} passed skip_review (token permission)` };
+  }
+  if (e.entityType === "log") {
+    return ctx.logAutoApprove ? { by: "policy:logs", byName: "Log policy", note: "Auto-approved: agent log entries skip sign-off (log settings)" } : null;
   }
   const policy = e.boardId ? ctx.autoApprove?.get(e.boardId) : undefined;
   if (!policy?.length) return null;

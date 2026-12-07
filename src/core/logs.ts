@@ -1,0 +1,574 @@
+import { z } from "zod";
+import { isHuman, type Ctx } from "../context";
+import { ApiError, badRequest, conflict, forbidden, notFound } from "../lib/errors";
+import { newId, nowIso, parseJson } from "../lib/util";
+import { getCardRow } from "./cards";
+import { eventStatement } from "./events";
+
+/**
+ * Life log (#61): one shared store for everything that happens rather than everything to do.
+ *
+ * Each entry has a `kind`. Known kinds carry validated, normalised data:
+ *   food     nutrition (items and/or totals: calories, macros, micronutrients)
+ *   water    amount_ml
+ *   workout  type, duration, exercises → sets (reps × weight), volume
+ *   habit    habit name + done/value
+ *   metric   name + value + unit (body weight, resting HR, sleep hours…)
+ * Any other kind (`sleep`, `mood`, `journal`, …) is accepted with free-form object data.
+ *
+ * Entries go through the same history/attribution/sign-off/revert machinery as cards, can link to a
+ * card, and are grouped by `date`, the local calendar day in the configured time zone.
+ */
+
+export const KNOWN_KINDS = ["food", "water", "workout", "habit", "metric"] as const;
+const KIND_RE = /^[a-z][a-z0-9_]{0,31}$/;
+
+const num = z.number().finite().nonnegative();
+export const NUTRIENTS = ["calories", "protein_g", "carbs_g", "fat_g", "fiber_g", "sugar_g", "saturated_fat_g", "sodium_mg", "cholesterol_mg", "potassium_mg"] as const;
+const nutrientShape = Object.fromEntries(NUTRIENTS.map((k) => [k, num.optional()])) as Record<(typeof NUTRIENTS)[number], z.ZodOptional<typeof num>>;
+const micros = z.record(z.string().min(1).max(64), num).describe("Micronutrients, e.g. {\"vitamin_c_mg\": 30, \"iron_mg\": 2}");
+
+export const foodItem = z.object({
+  name: z.string().min(1).max(200),
+  quantity: num.optional(),
+  unit: z.string().max(32).optional().describe("g, ml, cup, slice, serving…"),
+  ...nutrientShape,
+  micros: micros.optional(),
+});
+export const foodData = z.object({
+  meal: z.enum(["breakfast", "lunch", "dinner", "snack", "drink", "other"]).optional(),
+  items: z.array(foodItem).max(50).optional(),
+  ...nutrientShape,
+  micros: micros.optional(),
+});
+export const waterData = z.object({ amount_ml: num.max(20000) });
+export const workoutSet = z.object({
+  reps: z.number().int().min(0).max(10000).optional(),
+  weight: num.max(2000).optional(),
+  unit: z.enum(["kg", "lb"]).optional().describe("Weight unit. Default kg"),
+  duration_s: num.optional(),
+  distance_m: num.optional(),
+  rpe: z.number().min(0).max(10).optional(),
+});
+export const workoutExercise = z.object({
+  name: z.string().min(1).max(120),
+  sets: z.array(workoutSet).max(100).optional(),
+  notes: z.string().max(2000).optional(),
+});
+export const workoutData = z.object({
+  type: z.enum(["strength", "cardio", "mobility", "sport", "other"]).optional(),
+  duration_min: num.max(1440).optional(),
+  calories_burned: num.optional(),
+  distance_km: num.optional(),
+  avg_hr: num.max(300).optional(),
+  exercises: z.array(workoutExercise).max(50).optional(),
+});
+export const habitData = z.object({ habit: z.string().min(1).max(100), done: z.boolean().default(true), value: z.number().finite().optional(), unit: z.string().max(32).optional() });
+export const metricData = z.object({ name: z.string().min(1).max(64), value: z.number().finite(), unit: z.string().max(32).optional() });
+
+const SCHEMAS: Record<string, z.ZodType> = { food: foodData, water: waterData, workout: workoutData, habit: habitData, metric: metricData };
+
+const round = (n: number, d = 1) => Math.round(n * 10 ** d) / 10 ** d;
+const LB = 0.45359237;
+
+/** Validates and normalises `data` for a kind (adds computed totals). */
+function normaliseData(kind: string, raw: unknown): Record<string, any> {
+  const schema = SCHEMAS[kind];
+  if (!schema) {
+    if (raw === undefined || raw === null) return {};
+    if (typeof raw !== "object" || Array.isArray(raw)) throw new ApiError("validation_error", "data must be an object");
+    if (JSON.stringify(raw).length > 20000) throw new ApiError("validation_error", "data is too large (20 KB max)");
+    return raw as Record<string, any>;
+  }
+  const parsed = schema.safeParse(raw ?? {});
+  if (!parsed.success) {
+    throw new ApiError("validation_error", `Invalid ${kind} data: ` + parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; "));
+  }
+  const d: any = parsed.data;
+  if (kind === "food") {
+    // Totals: explicit top-level values win; otherwise sum the items.
+    const totals: Record<string, number> = {};
+    for (const k of NUTRIENTS) {
+      if (d[k] !== undefined) totals[k] = d[k];
+      else if (d.items?.some((i: any) => i[k] !== undefined)) totals[k] = round(d.items.reduce((s: number, i: any) => s + (i[k] ?? 0), 0));
+    }
+    const m: Record<string, number> = { ...(d.micros ?? {}) };
+    if (!d.micros) for (const i of d.items ?? []) for (const [k, v] of Object.entries(i.micros ?? {})) m[k] = round((m[k] ?? 0) + (v as number), 2);
+    d.totals = { ...totals, ...(Object.keys(m).length ? { micros: m } : {}) };
+  }
+  if (kind === "workout") {
+    let volume = 0;
+    for (const ex of d.exercises ?? []) {
+      for (const s of ex.sets ?? []) {
+        if (s.weight !== undefined) s.weight_kg = round(s.unit === "lb" ? s.weight * LB : s.weight, 2);
+        if (s.weight_kg !== undefined && s.reps) volume += s.weight_kg * s.reps;
+      }
+    }
+    d.volume_kg = round(volume);
+    d.set_count = (d.exercises ?? []).reduce((n: number, e: any) => n + (e.sets?.length ?? 0), 0);
+  }
+  return d;
+}
+
+function defaultTitle(kind: string, d: any): string {
+  switch (kind) {
+    case "food":
+      return d.items?.length ? d.items.map((i: any) => i.name).join(", ").slice(0, 200) : d.meal ? d.meal[0].toUpperCase() + d.meal.slice(1) : "Food";
+    case "water":
+      return `Water ${round(d.amount_ml, 0)} ml`;
+    case "workout":
+      return d.exercises?.length ? d.exercises.map((e: any) => e.name).join(", ").slice(0, 200) : d.type ? `${d.type[0].toUpperCase()}${d.type.slice(1)} workout` : "Workout";
+    case "habit":
+      return `${d.habit}${d.done === false ? " (skipped)" : ""}`;
+    case "metric":
+      return `${d.name}: ${d.value}${d.unit ? ` ${d.unit}` : ""}`;
+    default:
+      return kind[0].toUpperCase() + kind.slice(1);
+  }
+}
+
+// ---------------------------------------------------------------- settings
+
+export interface LogSettings {
+  timezone: string | null;
+  targets: Partial<Record<(typeof NUTRIENTS)[number] | "water_ml" | "workouts_per_week" | "workout_minutes_per_week", number>>;
+  agent_auto_approve: boolean;
+}
+const SETTINGS_KEY = "log_settings";
+
+export async function getLogSettings(db: D1Database): Promise<LogSettings> {
+  const row = await db.prepare(`SELECT value FROM settings WHERE key = ?`).bind(SETTINGS_KEY).first<{ value: string }>();
+  const s = parseJson<Partial<LogSettings>>(row?.value, {});
+  return { timezone: s.timezone ?? null, targets: s.targets ?? {}, agent_auto_approve: !!s.agent_auto_approve };
+}
+
+export function validTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function updateLogSettings(ctx: Ctx, input: { timezone?: string | null; targets?: Record<string, number | null | undefined>; agent_auto_approve?: boolean }) {
+  if (input.agent_auto_approve !== undefined && !isHuman(ctx.actor)) throw forbidden("Only a human can change whether agent log entries skip sign-off");
+  if (input.timezone && !validTimeZone(input.timezone)) throw badRequest(`Unknown time zone '${input.timezone}'. Use an IANA name like 'America/New_York'.`);
+  const cur = await getLogSettings(ctx.db);
+  const targets = { ...cur.targets };
+  for (const [k, v] of Object.entries(input.targets ?? {})) {
+    if (v === undefined) continue;
+    if (v === null) delete (targets as any)[k];
+    else (targets as any)[k] = v;
+  }
+  const next: LogSettings = {
+    timezone: input.timezone !== undefined ? input.timezone : cur.timezone,
+    targets,
+    agent_auto_approve: input.agent_auto_approve ?? cur.agent_auto_approve,
+  };
+  await ctx.db
+    .prepare(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+    .bind(SETTINGS_KEY, JSON.stringify(next), nowIso())
+    .run();
+  return { ...next, effective_timezone: next.timezone ?? "UTC" };
+}
+
+/** YYYY-MM-DD of an instant in a time zone. */
+export function localDate(iso: string, tz: string): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(iso));
+}
+
+function addDays(date: string, n: number): string {
+  const d = new Date(date + "T00:00:00Z");
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+// ---------------------------------------------------------------- serialisation
+
+export function logOut(r: any) {
+  return {
+    id: r.id as string,
+    kind: r.kind as string,
+    title: r.title as string,
+    occurred_at: r.occurred_at as string,
+    date: r.local_date as string,
+    data: parseJson<Record<string, unknown>>(r.data, {}),
+    notes: r.notes as string,
+    tags: parseJson<string[]>(r.tags, []),
+    card_id: (r.card_id as string | null) ?? null,
+    deleted: r.deleted_at != null,
+    created_at: r.created_at as string,
+    updated_at: r.updated_at as string,
+    created_by: { id: r.created_by_id, name: r.created_by_name, kind: r.created_by_kind },
+    updated_by: { id: r.updated_by_id, name: r.updated_by_name, kind: r.updated_by_kind },
+    version: r.version as number,
+  };
+}
+
+async function getLogRow(ctx: Ctx, id: string) {
+  const row = await ctx.db.prepare(`SELECT * FROM logs WHERE id = ?`).bind(id).first<any>();
+  if (!row) throw notFound("Log entry", id);
+  return row;
+}
+
+function normTags(tags: string[] | undefined): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of tags ?? []) {
+    const v = t.trim();
+    if (v && !seen.has(v.toLowerCase())) seen.add(v.toLowerCase()), out.push(v);
+  }
+  return out.slice(0, 50);
+}
+
+async function resolveWhen(ctx: Ctx, input: { occurred_at?: string; date?: string }): Promise<{ occurred_at: string; local_date: string }> {
+  const tz = (await getLogSettings(ctx.db)).timezone ?? "UTC";
+  if (input.occurred_at) {
+    const t = Date.parse(input.occurred_at);
+    if (Number.isNaN(t)) throw new ApiError("validation_error", "occurred_at must be an ISO 8601 timestamp");
+    const iso = new Date(t).toISOString();
+    return { occurred_at: iso, local_date: input.date ?? localDate(iso, tz) };
+  }
+  if (input.date) {
+    // A date without a time: noon UTC keeps it on that calendar day almost everywhere; `date` is authoritative.
+    return { occurred_at: `${input.date}T12:00:00.000Z`, local_date: input.date };
+  }
+  const now = nowIso();
+  return { occurred_at: now, local_date: localDate(now, tz) };
+}
+
+// ---------------------------------------------------------------- writes
+
+export interface LogInput {
+  kind: string;
+  title?: string;
+  occurred_at?: string;
+  date?: string;
+  data?: unknown;
+  notes?: string;
+  tags?: string[];
+  card_id?: string | null;
+  reason?: string;
+}
+
+export async function createLog(ctx: Ctx, input: LogInput) {
+  const kind = input.kind.trim().toLowerCase();
+  if (!KIND_RE.test(kind)) throw new ApiError("validation_error", "kind must be lowercase letters, digits or _ (e.g. food, workout, sleep)");
+  const data = normaliseData(kind, input.data);
+  const when = await resolveWhen(ctx, input);
+  const card = input.card_id ? await getCardRow(ctx, input.card_id) : null;
+  const now = nowIso();
+  const row = {
+    id: newId("log"),
+    kind,
+    title: (input.title?.trim() || defaultTitle(kind, data)).slice(0, 300),
+    occurred_at: when.occurred_at,
+    local_date: when.local_date,
+    data: JSON.stringify(data),
+    notes: input.notes ?? "",
+    tags: JSON.stringify(normTags(input.tags)),
+    card_id: card?.id ?? null,
+    created_at: now,
+    updated_at: now,
+    created_by_id: ctx.actor.id,
+    created_by_name: ctx.actor.name,
+    created_by_kind: ctx.actor.kind,
+    updated_by_id: ctx.actor.id,
+    updated_by_name: ctx.actor.name,
+    updated_by_kind: ctx.actor.kind,
+    version: 1,
+    deleted_at: null,
+  };
+  const keys = Object.keys(row);
+  await ctx.db.batch([
+    ctx.db.prepare(`INSERT INTO logs (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`).bind(...Object.values(row)),
+    eventStatement(ctx, { entityType: "log", entityId: row.id, cardId: row.card_id, action: "create", after: logOut(row), reason: input.reason }).stmt,
+  ]);
+  return logOut(row);
+}
+
+async function writeLog(ctx: Ctx, row: any, next: any, action: string, reason?: string | null, extra: { revertOf?: string; reviewable?: boolean } = {}) {
+  const now = nowIso();
+  const updated = { ...next, updated_at: now, updated_by_id: ctx.actor.id, updated_by_name: ctx.actor.name, updated_by_kind: ctx.actor.kind, version: row.version + 1 };
+  const ev = eventStatement(
+    ctx,
+    { entityType: "log", entityId: row.id, cardId: updated.card_id, action, before: logOut(row), after: logOut(updated), reason, ...extra },
+    true,
+  );
+  const res = await ctx.db.batch([
+    ctx.db
+      .prepare(
+        `UPDATE logs SET kind = ?, title = ?, occurred_at = ?, local_date = ?, data = ?, notes = ?, tags = ?, card_id = ?, deleted_at = ?,
+           updated_at = ?, updated_by_id = ?, updated_by_name = ?, updated_by_kind = ?, version = version + 1
+         WHERE id = ? AND version = ?`,
+      )
+      .bind(
+        updated.kind,
+        updated.title,
+        updated.occurred_at,
+        updated.local_date,
+        updated.data,
+        updated.notes,
+        updated.tags,
+        updated.card_id,
+        updated.deleted_at,
+        now,
+        ctx.actor.id,
+        ctx.actor.name,
+        ctx.actor.kind,
+        row.id,
+        row.version,
+      ),
+    ev.stmt,
+  ]);
+  if (res[0].meta.changes === 0) throw conflict("Log entry was modified concurrently; fetch it again and retry");
+  return { entry: logOut(updated), eventId: ev.id };
+}
+
+export async function updateLog(
+  ctx: Ctx,
+  input: { log_id: string; title?: string; occurred_at?: string; date?: string; data?: unknown; notes?: string; tags?: string[]; card_id?: string | null; expected_version?: number; reason?: string },
+) {
+  const row = await getLogRow(ctx, input.log_id);
+  if (row.deleted_at) throw conflict("Log entry is deleted; restore it first");
+  if (input.expected_version !== undefined && input.expected_version !== row.version) {
+    throw conflict(`Log entry was modified (version ${row.version}, expected ${input.expected_version})`, { current: logOut(row) });
+  }
+  const next = { ...row };
+  if (input.data !== undefined) {
+    const data = normaliseData(row.kind, input.data);
+    next.data = JSON.stringify(data);
+    if (input.title === undefined && row.title === defaultTitle(row.kind, parseJson(row.data, {}))) next.title = defaultTitle(row.kind, data);
+  }
+  if (input.title !== undefined) next.title = input.title.trim().slice(0, 300) || row.title;
+  if (input.occurred_at !== undefined || input.date !== undefined) {
+    const when = await resolveWhen(ctx, { occurred_at: input.occurred_at, date: input.date });
+    next.occurred_at = when.occurred_at;
+    next.local_date = when.local_date;
+  }
+  if (input.notes !== undefined) next.notes = input.notes;
+  if (input.tags !== undefined) next.tags = JSON.stringify(normTags(input.tags));
+  if (input.card_id !== undefined) next.card_id = input.card_id ? (await getCardRow(ctx, input.card_id)).id : null;
+  return (await writeLog(ctx, row, next, "update", input.reason)).entry;
+}
+
+export async function deleteLog(ctx: Ctx, input: { log_id: string; restore?: boolean; reason?: string }) {
+  const row = await getLogRow(ctx, input.log_id);
+  if (input.restore) {
+    if (!row.deleted_at) return logOut(row);
+    return (await writeLog(ctx, row, { ...row, deleted_at: null }, "restore", input.reason)).entry;
+  }
+  if (row.deleted_at) return logOut(row);
+  return (await writeLog(ctx, row, { ...row, deleted_at: nowIso() }, "delete", input.reason)).entry;
+}
+
+/** Used by revert_event: restore a log entry's before-state (or delete it if the event created it). */
+export async function revertLogEvent(ctx: Ctx, e: any, before: any, after: any, force: boolean | undefined, opts: { reason: string; revertOf: string; reviewable: boolean }) {
+  const row = await getLogRow(ctx, e.entity_id);
+  if (!force && after && row.version !== after.version) {
+    throw conflict(`Log entry ${row.id} changed after this event (now version ${row.version}). Pass force: true to overwrite.`);
+  }
+  const next =
+    e.action === "create"
+      ? { ...row, deleted_at: row.deleted_at ?? nowIso() }
+      : {
+          ...row,
+          title: before.title,
+          occurred_at: before.occurred_at,
+          local_date: before.date,
+          data: JSON.stringify(before.data ?? {}),
+          notes: before.notes ?? "",
+          tags: JSON.stringify(before.tags ?? []),
+          card_id: before.card_id ?? null,
+          deleted_at: before.deleted ? (row.deleted_at ?? nowIso()) : null,
+        };
+  return (await writeLog(ctx, row, next, "revert", opts.reason, { revertOf: opts.revertOf, reviewable: opts.reviewable })).eventId;
+}
+
+// ---------------------------------------------------------------- reads
+
+export interface ListLogsInput {
+  kind?: string | string[];
+  date_from?: string;
+  date_to?: string;
+  q?: string;
+  tags?: string[];
+  card_id?: string;
+  include_deleted?: boolean;
+  order?: "asc" | "desc";
+  limit?: number;
+  offset?: number;
+}
+
+export async function listLogs(ctx: Ctx, input: ListLogsInput) {
+  const where: string[] = [];
+  const args: unknown[] = [];
+  const kinds = (Array.isArray(input.kind) ? input.kind : input.kind ? [input.kind] : []).map((k) => k.trim().toLowerCase()).filter(Boolean);
+  if (kinds.length) where.push(`kind IN (${kinds.map(() => "?").join(",")})`), args.push(...kinds);
+  if (input.date_from && input.date_to && input.date_from > input.date_to) throw badRequest("date_from must be on or before date_to");
+  if (input.date_from) where.push(`local_date >= ?`), args.push(input.date_from);
+  if (input.date_to) where.push(`local_date <= ?`), args.push(input.date_to);
+  for (const t of (input.q ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 10)) {
+    const like = `%${t.replace(/[\\%_]/g, (m) => "\\" + m)}%`;
+    where.push(`(title LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\' OR data LIKE ? ESCAPE '\\')`), args.push(like, like, like);
+  }
+  for (const t of normTags(input.tags)) where.push(`EXISTS (SELECT 1 FROM json_each(logs.tags) j WHERE lower(j.value) = lower(?))`), args.push(t);
+  if (input.card_id) where.push(`card_id = ?`), args.push((await getCardRow(ctx, input.card_id)).id);
+  if (!input.include_deleted) where.push(`deleted_at IS NULL`);
+  const limit = Math.min(Math.max(input.limit ?? 50, 1), 500);
+  const offset = Math.max(input.offset ?? 0, 0);
+  const dir = input.order === "asc" ? "ASC" : "DESC";
+  const w = where.length ? "WHERE " + where.join(" AND ") : "";
+  const [rows, count] = await ctx.db.batch([
+    ctx.db.prepare(`SELECT * FROM logs ${w} ORDER BY occurred_at ${dir}, id ${dir} LIMIT ? OFFSET ?`).bind(...args, limit + 1, offset),
+    ctx.db.prepare(`SELECT COUNT(*) AS n FROM logs ${w}`).bind(...args),
+  ]);
+  const results = rows.results as any[];
+  const has_more = results.length > limit;
+  return { entries: results.slice(0, limit).map(logOut), total: (count.results[0] as any).n as number, has_more, next_offset: has_more ? offset + limit : null };
+}
+
+export async function getLog(ctx: Ctx, id: string) {
+  return logOut(await getLogRow(ctx, id));
+}
+
+/**
+ * Per-day roll-up across kinds: nutrition totals vs targets, water, workouts, habits, latest metrics.
+ * Defaults to the last 7 days ending today (in the configured time zone).
+ */
+export async function getSummary(ctx: Ctx, input: { date?: string; date_from?: string; date_to?: string }) {
+  const settings = await getLogSettings(ctx.db);
+  const tz = settings.timezone ?? "UTC";
+  const today = localDate(nowIso(), tz);
+  const to = input.date ?? input.date_to ?? today;
+  const from = input.date ?? input.date_from ?? addDays(to, -6);
+  if (from > to) throw badRequest("date_from must be on or before date_to");
+  const span = Math.round((Date.parse(to) - Date.parse(from)) / 86400000) + 1;
+  if (span > 366) throw badRequest("Summaries cover at most 366 days");
+  const { results } = await ctx.db
+    .prepare(`SELECT * FROM logs WHERE deleted_at IS NULL AND local_date BETWEEN ? AND ? ORDER BY occurred_at`)
+    .bind(from, to)
+    .all<any>();
+
+  type Day = {
+    date: string;
+    nutrition: Record<string, number> & { micros?: Record<string, number> };
+    food_entries: number;
+    water_ml: number;
+    workouts: { count: number; minutes: number; volume_kg: number; calories_burned: number; titles: string[] };
+    habits: { habit: string; done: boolean; value?: number; unit?: string }[];
+    metrics: { name: string; value: number; unit?: string }[];
+    other: Record<string, number>;
+    entries: number;
+  };
+  const days = new Map<string, Day>();
+  for (let i = 0; i < span; i++) {
+    const date = addDays(from, i);
+    days.set(date, { date, nutrition: {}, food_entries: 0, water_ml: 0, workouts: { count: 0, minutes: 0, volume_kg: 0, calories_burned: 0, titles: [] }, habits: [], metrics: [], other: {}, entries: 0 });
+  }
+  const latestMetric = new Map<string, { value: number; unit?: string; date: string }>();
+  for (const r of results) {
+    const day = days.get(r.local_date);
+    if (!day) continue;
+    const d = parseJson<any>(r.data, {});
+    day.entries++;
+    if (r.kind === "food") {
+      day.food_entries++;
+      for (const [k, v] of Object.entries(d.totals ?? {})) {
+        if (k === "micros") {
+          day.nutrition.micros ??= {};
+          for (const [mk, mv] of Object.entries(v as Record<string, number>)) day.nutrition.micros[mk] = round((day.nutrition.micros[mk] ?? 0) + mv, 2);
+        } else day.nutrition[k] = round((day.nutrition[k] ?? 0) + (v as number));
+      }
+    } else if (r.kind === "water") day.water_ml += d.amount_ml ?? 0;
+    else if (r.kind === "workout") {
+      day.workouts.count++;
+      day.workouts.minutes = round(day.workouts.minutes + (d.duration_min ?? 0));
+      day.workouts.volume_kg = round(day.workouts.volume_kg + (d.volume_kg ?? 0));
+      day.workouts.calories_burned = round(day.workouts.calories_burned + (d.calories_burned ?? 0));
+      day.workouts.titles.push(r.title);
+    } else if (r.kind === "habit") day.habits.push({ habit: d.habit, done: d.done !== false, value: d.value, unit: d.unit });
+    else if (r.kind === "metric") {
+      day.metrics.push({ name: d.name, value: d.value, unit: d.unit });
+      latestMetric.set(d.name, { value: d.value, unit: d.unit, date: r.local_date });
+    } else day.other[r.kind] = (day.other[r.kind] ?? 0) + 1;
+  }
+
+  const list = [...days.values()];
+  const logged = list.filter((d) => d.food_entries > 0);
+  const avg = (f: (d: Day) => number, of: Day[]) => (of.length ? round(of.reduce((s, d) => s + f(d), 0) / of.length) : null);
+  const averages: Record<string, number | null> = {};
+  for (const k of NUTRIENTS) averages[k] = avg((d) => d.nutrition[k] ?? 0, logged);
+  averages.water_ml = avg((d) => d.water_ml, list);
+  const totals = {
+    workouts: list.reduce((s, d) => s + d.workouts.count, 0),
+    workout_minutes: round(list.reduce((s, d) => s + d.workouts.minutes, 0)),
+    volume_kg: round(list.reduce((s, d) => s + d.workouts.volume_kg, 0)),
+    water_ml: list.reduce((s, d) => s + d.water_ml, 0),
+    days_with_food_logged: logged.length,
+  };
+  const progress: Record<string, { target: number; value: number | null; pct: number | null }> = {};
+  for (const [k, target] of Object.entries(settings.targets)) {
+    if (target === undefined) continue;
+    let value: number | null;
+    if (k === "workouts_per_week") value = round((totals.workouts / span) * 7);
+    else if (k === "workout_minutes_per_week") value = round((totals.workout_minutes / span) * 7);
+    else if (span === 1) value = k === "water_ml" ? list[0].water_ml : (list[0].nutrition[k] ?? 0);
+    else value = averages[k] ?? null;
+    progress[k] = { target, value, pct: value === null || !target ? null : Math.round((value / target) * 100) };
+  }
+  return {
+    timezone: tz,
+    today,
+    date_from: from,
+    date_to: to,
+    targets: settings.targets,
+    progress,
+    averages: { ...averages, basis: "nutrition averaged over days with food logged; water over all days" },
+    totals,
+    latest_metrics: Object.fromEntries(latestMetric),
+    days: list,
+  };
+}
+
+/** Sets over time for one exercise (case-insensitive name match), with best set and estimated 1RM (Epley). */
+export async function exerciseHistory(ctx: Ctx, input: { exercise: string; limit?: number }) {
+  const name = input.exercise.trim().toLowerCase();
+  if (!name) throw badRequest("exercise is required");
+  const { results } = await ctx.db
+    .prepare(
+      `SELECT l.* FROM logs l WHERE l.kind = 'workout' AND l.deleted_at IS NULL
+         AND EXISTS (SELECT 1 FROM json_each(l.data, '$.exercises') e WHERE lower(json_extract(e.value, '$.name')) = ?)
+       ORDER BY l.occurred_at DESC LIMIT ?`,
+    )
+    .bind(name, Math.min(Math.max(input.limit ?? 20, 1), 200))
+    .all<any>();
+  let pr: { weight_kg: number; reps: number; date: string } | null = null;
+  let best1rm: { value: number; date: string } | null = null;
+  const sessions = results.map((r) => {
+    const d = parseJson<any>(r.data, {});
+    const sets = (d.exercises ?? []).filter((e: any) => e.name.toLowerCase() === name).flatMap((e: any) => e.sets ?? []);
+    let volume = 0;
+    let top: any = null;
+    let e1rm = 0;
+    for (const s of sets) {
+      if (s.weight_kg === undefined) continue;
+      volume += s.weight_kg * (s.reps ?? 0);
+      if (!top || s.weight_kg > top.weight_kg || (s.weight_kg === top.weight_kg && (s.reps ?? 0) > (top.reps ?? 0))) top = s;
+      if (s.reps) e1rm = Math.max(e1rm, s.weight_kg * (1 + s.reps / 30));
+    }
+    if (top && (!pr || top.weight_kg > pr.weight_kg)) pr = { weight_kg: top.weight_kg, reps: top.reps ?? 0, date: r.local_date };
+    if (e1rm && (!best1rm || e1rm > best1rm.value)) best1rm = { value: round(e1rm), date: r.local_date };
+    return { log_id: r.id, date: r.local_date, sets, top_set: top, volume_kg: round(volume), est_1rm_kg: e1rm ? round(e1rm) : null };
+  });
+  return { exercise: input.exercise, sessions, heaviest_set: pr, best_est_1rm_kg: best1rm };
+}
+
+export const KIND_DESCRIPTIONS = {
+  food: "food: {meal?, items?: [{name, quantity?, unit?, calories?, protein_g?, carbs_g?, fat_g?, fiber_g?, sugar_g?, sodium_mg?, micros?}], or top-level totals}",
+  water: "water: {amount_ml}",
+  workout: "workout: {type?, duration_min?, calories_burned?, distance_km?, avg_hr?, exercises?: [{name, sets?: [{reps?, weight?, unit?: kg|lb, duration_s?, distance_m?, rpe?}]}]}",
+  habit: "habit: {habit, done?, value?, unit?}",
+  metric: "metric: {name, value, unit?} (e.g. body weight)",
+};

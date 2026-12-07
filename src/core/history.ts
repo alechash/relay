@@ -3,6 +3,7 @@ import { badRequest, conflict, notFound } from "../lib/errors";
 import { nowIso } from "../lib/util";
 import { getCardRow, writeCard } from "./cards";
 import { eventStatement } from "./events";
+import { revertLogEvent } from "./logs";
 import { boardOut, columnOut, commentOut, eventOut } from "./serialize";
 
 /**
@@ -330,6 +331,8 @@ export async function revertEvent(ctx: Ctx, input: { event_id: string; force?: b
     });
     await ctx.db.batch([ctx.db.prepare(`UPDATE comments SET deleted_at = ? WHERE id = ?`).bind(deletedAt, row.id), ev.stmt]);
     revertId = ev.id;
+  } else if (e.entity_type === "log") {
+    revertId = await revertLogEvent(ctx, e, before, after, input.force, opts);
   } else {
     throw badRequest(`Events on ${e.entity_type} cannot be reverted`);
   }

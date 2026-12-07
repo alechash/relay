@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ApiError } from "../lib/errors";
 import { AUTO_APPROVE_ACTIONS, isHuman } from "../context";
 import { createBoard, getBoard, listBoards, updateBoard } from "../core/boards";
 import {
@@ -16,6 +17,21 @@ import {
 import { createColumn, updateColumn } from "../core/columns";
 import { batchCreateCards, batchUpdateCards, MAX_BATCH } from "../core/batch";
 import { createWebhook, listDeliveries, listWebhooks, retryDelivery, updateWebhook } from "../core/webhooks";
+import {
+  createLog,
+  deleteLog,
+  exerciseHistory,
+  foodItem,
+  getLog,
+  getLogSettings,
+  getSummary,
+  KIND_DESCRIPTIONS,
+  listLogs,
+  NUTRIENTS,
+  updateLog,
+  updateLogSettings,
+  workoutExercise,
+} from "../core/logs";
 import { listCards, listLabels, searchCards, updateLabel } from "../core/search";
 import { approveChanges, getEvent, listEvents, listReviews, rejectChanges, revertEvent } from "../core/history";
 import { createToken, listTokens, revokeToken, updateToken } from "../core/tokens";
@@ -514,7 +530,7 @@ export const operations: Operation[] = [
       board_id: z.string().optional(),
       card_id: z.string().optional().describe("Card id, number or #ref"),
       entity_id: z.string().optional(),
-      entity_type: z.enum(["board", "column", "card", "comment", "token"]).optional(),
+      entity_type: z.enum(["board", "column", "card", "comment", "token", "log"]).optional(),
       actor_id: z.string().optional(),
       actor_kind: z.enum(["owner", "human", "agent"]).optional(),
       session_id: z.string().optional(),
@@ -659,6 +675,242 @@ export const operations: Operation[] = [
     access: "human",
     input: z.object({ token_id: z.string() }),
     handler: (ctx, i) => revokeToken(ctx, i),
+  }),
+
+  // ------------------------------------------------------------------ life log (#61)
+  // Specific paths (/logs/summary, /logs/settings, …) are listed before /logs/{log_id} so they win routing.
+  op({
+    name: "get_fitness_summary",
+    method: "GET",
+    path: "/logs/summary",
+    tag: "Life log",
+    summary: "Daily totals and progress: nutrition, water, workouts, habits, metrics",
+    description:
+      "Per-day roll-up for a date range (default: the last 7 days ending today in your time zone; pass date for a single day). Includes nutrition totals (calories, macros, micronutrients), water, workout count/minutes/volume, habits, metrics, averages, and progress against your targets.",
+    access: "read",
+    input: z.object({
+      date: date.optional().describe("Single day shortcut"),
+      date_from: date.optional().describe("Inclusive"),
+      date_to: date.optional().describe("Inclusive; default today"),
+    }),
+    handler: (ctx, i) => getSummary(ctx, i),
+  }),
+  op({
+    name: "get_exercise_history",
+    method: "GET",
+    path: "/logs/exercises/history",
+    tag: "Life log",
+    summary: "Progress for one exercise: sets per session, top set, estimated 1RM",
+    access: "read",
+    input: z.object({ exercise: z.string().min(1).max(120).describe("Exercise name, case-insensitive (e.g. 'Bench press')"), limit: z.number().int().min(1).max(200).optional() }),
+    handler: (ctx, i) => exerciseHistory(ctx, i),
+  }),
+  op({
+    name: "get_log_settings",
+    method: "GET",
+    path: "/logs/settings",
+    tag: "Life log",
+    summary: "Time zone, daily targets and agent sign-off setting for the life log",
+    access: "read",
+    input: z.object({}),
+    handler: async (ctx) => {
+      const s = await getLogSettings(ctx.db);
+      return { ...s, effective_timezone: s.timezone ?? "UTC" };
+    },
+  }),
+  op({
+    name: "update_log_settings",
+    method: "PATCH",
+    path: "/logs/settings",
+    tag: "Life log",
+    summary: "Set the time zone, daily targets, or whether agent log entries skip sign-off",
+    description:
+      "timezone: IANA name used to group entries into days. targets: daily goals (calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g, sodium_mg, water_ml) and weekly ones (workouts_per_week, workout_minutes_per_week); null removes one. agent_auto_approve (humans only): agent log entries are recorded as auto-approved instead of queued for sign-off.",
+    access: "write",
+    input: z.object({
+      timezone: z.string().max(64).nullable().optional(),
+      targets: z
+        .object(
+          Object.fromEntries([...NUTRIENTS, "water_ml", "workouts_per_week", "workout_minutes_per_week"].map((k) => [k, z.number().nonnegative().nullable().optional()])),
+        )
+        .strict()
+        .optional(),
+      agent_auto_approve: z.boolean().optional(),
+    }),
+    handler: (ctx, i) => updateLogSettings(ctx, i),
+  }),
+  op({
+    name: "log_nutrition",
+    method: "POST",
+    path: "/logs/food",
+    tag: "Life log",
+    summary: "Log food or drink with calories, macros and micronutrients",
+    description:
+      "Either items (each with its own nutrients; totals are summed) or a single `name` plus nutrients. Explicit top-level nutrients override item sums. Time: occurred_at (ISO) or date (YYYY-MM-DD), default now.",
+    access: "write",
+    status: 201,
+    input: z.object({
+      meal: z.enum(["breakfast", "lunch", "dinner", "snack", "drink", "other"]).optional(),
+      name: z.string().min(1).max(200).optional().describe("Single-item shortcut instead of items"),
+      quantity: z.number().nonnegative().optional(),
+      unit: z.string().max(32).optional(),
+      items: z.array(foodItem).max(50).optional(),
+      ...Object.fromEntries(NUTRIENTS.map((k) => [k, z.number().nonnegative().optional()])),
+      micros: z.record(z.string(), z.number().nonnegative()).optional(),
+      title: z.string().max(300).optional(),
+      occurred_at: z.string().optional(),
+      date: date.optional(),
+      notes: z.string().max(10000).optional(),
+      tags: z.array(z.string().min(1).max(64)).max(50).optional(),
+      card_id: z.string().optional(),
+      reason,
+    }),
+    handler: (ctx, i: any) => {
+      const { meal, name, quantity, unit, items, micros, title, occurred_at, date: d, notes, tags, card_id, reason: r } = i;
+      const nutrients = Object.fromEntries(NUTRIENTS.filter((k) => i[k] !== undefined).map((k) => [k, i[k]]));
+      if (!items?.length && !name) throw new ApiError("validation_error", "Provide items, or a name for a single item");
+      const data = items?.length ? { meal, items, micros, ...nutrients } : { meal, items: [{ name, quantity, unit, micros, ...nutrients }] };
+      return createLog(ctx, { kind: "food", title, data, occurred_at, date: d, notes, tags, card_id, reason: r });
+    },
+  }),
+  op({
+    name: "log_water",
+    method: "POST",
+    path: "/logs/water",
+    tag: "Life log",
+    summary: "Log water intake",
+    access: "write",
+    status: 201,
+    input: z.object({
+      amount: z.number().positive().max(20000),
+      unit: z.enum(["ml", "l", "oz", "cup"]).optional().describe("Default ml. oz = US fl oz, cup = 240 ml"),
+      occurred_at: z.string().optional(),
+      date: date.optional(),
+      notes: z.string().max(10000).optional(),
+      reason,
+    }),
+    handler: (ctx, i) => {
+      const factor = { ml: 1, l: 1000, oz: 29.5735, cup: 240 }[i.unit ?? "ml"];
+      return createLog(ctx, { kind: "water", data: { amount_ml: Math.round(i.amount * factor) }, occurred_at: i.occurred_at, date: i.date, notes: i.notes, reason: i.reason });
+    },
+  }),
+  op({
+    name: "log_workout",
+    method: "POST",
+    path: "/logs/workout",
+    tag: "Life log",
+    summary: "Log a workout with exercises, sets, reps and weight",
+    description: "Weights may be kg or lb per set (normalised to weight_kg); volume_kg and set_count are computed.",
+    access: "write",
+    status: 201,
+    input: z.object({
+      title: z.string().max(300).optional(),
+      type: z.enum(["strength", "cardio", "mobility", "sport", "other"]).optional(),
+      duration_min: z.number().nonnegative().max(1440).optional(),
+      calories_burned: z.number().nonnegative().optional(),
+      distance_km: z.number().nonnegative().optional(),
+      avg_hr: z.number().nonnegative().max(300).optional(),
+      exercises: z.array(workoutExercise).max(50).optional(),
+      occurred_at: z.string().optional(),
+      date: date.optional(),
+      notes: z.string().max(10000).optional(),
+      tags: z.array(z.string().min(1).max(64)).max(50).optional(),
+      card_id: z.string().optional(),
+      reason,
+    }),
+    handler: (ctx, i) => {
+      const { title, occurred_at, date: d, notes, tags, card_id, reason: r, ...data } = i;
+      return createLog(ctx, { kind: "workout", title, data, occurred_at, date: d, notes, tags, card_id, reason: r });
+    },
+  }),
+  op({
+    name: "log_entry",
+    method: "POST",
+    path: "/logs",
+    tag: "Life log",
+    summary: "Log anything: food, water, workout, habit, metric, or a custom kind",
+    description:
+      "Generic life-log entry. Known kinds validate `data`: " +
+      Object.values(KIND_DESCRIPTIONS).join("; ") +
+      ". Any other lowercase kind (sleep, mood, journal, …) accepts free-form object data. Link to a card with card_id.",
+    access: "write",
+    status: 201,
+    input: z.object({
+      kind: z.string().min(1).max(32),
+      title: z.string().max(300).optional().describe("Defaults to a summary of the data"),
+      data: z.record(z.string(), z.unknown()).optional(),
+      occurred_at: z.string().optional().describe("ISO 8601; default now"),
+      date: date.optional().describe("Calendar day (in your time zone) if no exact time"),
+      notes: z.string().max(10000).optional(),
+      tags: z.array(z.string().min(1).max(64)).max(50).optional(),
+      card_id: z.string().optional().describe("Link to a card (id, number or #ref)"),
+      reason,
+    }),
+    handler: (ctx, i) => createLog(ctx, i),
+  }),
+  op({
+    name: "list_logs",
+    method: "GET",
+    path: "/logs",
+    tag: "Life log",
+    summary: "List life-log entries",
+    description: "Filter by kind(s), inclusive date range (local days), text (title/notes/data), tags, or linked card. Newest first by default.",
+    access: "read",
+    input: z.object({
+      kind: z.union([z.string(), z.array(z.string()).max(20)]).optional(),
+      date_from: date.optional(),
+      date_to: date.optional(),
+      q: z.string().max(500).optional(),
+      tags: z.array(z.string()).max(20).optional(),
+      card_id: z.string().optional(),
+      include_deleted: z.boolean().optional(),
+      order: z.enum(["asc", "desc"]).optional(),
+      limit: z.number().int().min(1).max(500).optional(),
+      offset: z.number().int().min(0).optional(),
+    }),
+    handler: (ctx, i) => listLogs(ctx, i),
+  }),
+  op({
+    name: "get_log",
+    method: "GET",
+    path: "/logs/{log_id}",
+    tag: "Life log",
+    summary: "Get one life-log entry",
+    access: "read",
+    input: z.object({ log_id: z.string() }),
+    handler: (ctx, i) => getLog(ctx, i.log_id),
+  }),
+  op({
+    name: "update_log",
+    method: "PATCH",
+    path: "/logs/{log_id}",
+    tag: "Life log",
+    summary: "Edit a life-log entry",
+    description: "data replaces the entry's data and is re-validated for its kind.",
+    access: "write",
+    input: z.object({
+      log_id: z.string(),
+      title: z.string().max(300).optional(),
+      data: z.record(z.string(), z.unknown()).optional(),
+      occurred_at: z.string().optional(),
+      date: date.optional(),
+      notes: z.string().max(10000).optional(),
+      tags: z.array(z.string().min(1).max(64)).max(50).optional(),
+      card_id: z.string().nullable().optional(),
+      expected_version: expectedVersion,
+      reason,
+    }),
+    handler: (ctx, i) => updateLog(ctx, i),
+  }),
+  op({
+    name: "delete_log",
+    method: "DELETE",
+    path: "/logs/{log_id}",
+    tag: "Life log",
+    summary: "Delete (or restore) a life-log entry; kept in history",
+    access: "write",
+    input: z.object({ log_id: z.string(), restore: z.boolean().optional(), reason }),
+    handler: (ctx, i) => deleteLog(ctx, i),
   }),
 
   // ------------------------------------------------------------------ webhooks

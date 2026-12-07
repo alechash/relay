@@ -188,6 +188,36 @@ const MIGRATIONS: { id: number; name: string; statements: string[] }[] = [
       `CREATE INDEX IF NOT EXISTS idx_deliveries_hook ON webhook_deliveries(webhook_id, created_at)`,
     ],
   },
+  {
+    id: 7,
+    name: "life_logs",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS logs (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        local_date TEXT NOT NULL,
+        data TEXT NOT NULL DEFAULT '{}',
+        notes TEXT NOT NULL DEFAULT '',
+        tags TEXT NOT NULL DEFAULT '[]',
+        card_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        created_by_id TEXT NOT NULL,
+        created_by_name TEXT NOT NULL,
+        created_by_kind TEXT NOT NULL,
+        updated_by_id TEXT NOT NULL,
+        updated_by_name TEXT NOT NULL,
+        updated_by_kind TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        deleted_at TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_logs_date ON logs(local_date, kind)`,
+      `CREATE INDEX IF NOT EXISTS idx_logs_kind_time ON logs(kind, occurred_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_logs_card ON logs(card_id) WHERE card_id IS NOT NULL`,
+    ],
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;

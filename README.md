@@ -123,6 +123,7 @@ Manage webhooks in Settings → Webhooks, or with the `*_webhook` operations. Ea
 | History | `GET /events` · `GET /events/{id}` · `POST /events/{id}/revert` |
 | Sign-off | `GET /reviews` · `POST /reviews/approve` · `POST /reviews/reject` |
 | Tokens | `GET/POST /tokens` · `PATCH/DELETE /tokens/{id}` |
+| Life log | `POST /logs/food` log_nutrition · `POST /logs/water` log_water · `POST /logs/workout` log_workout · `POST /logs` log_entry (any kind) · `GET /logs` list_logs · `GET/PATCH/DELETE /logs/{id}` · `GET /logs/summary` get_fitness_summary · `GET /logs/exercises/history` get_exercise_history · `GET/PATCH /logs/settings` (time zone, targets, agent auto-approve) |
 | Webhooks | `GET/POST /webhooks` · `PATCH /webhooks/{id}` (disable, rotate secret) · `GET /webhooks/deliveries` · `POST /webhooks/deliveries/{id}/retry` |
 
 Conventions:
