@@ -115,7 +115,7 @@ function defaultTitle(kind: string, d: any): string {
     case "food":
       return d.items?.length ? d.items.map((i: any) => i.name).join(", ").slice(0, 200) : d.meal ? d.meal[0].toUpperCase() + d.meal.slice(1) : "Food";
     case "water":
-      return `Water ${round(d.amount_ml, 0)} ml`;
+      return "Water";
     case "workout":
       return d.exercises?.length ? d.exercises.map((e: any) => e.name).join(", ").slice(0, 200) : d.type ? `${d.type[0].toUpperCase()}${d.type.slice(1)} workout` : "Workout";
     case "habit":

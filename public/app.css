@@ -374,6 +374,36 @@ label.field { display: grid; gap: var(--space-1); font-size: var(--text-sm); col
 .filters { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-4); }
 .filters .select { width: auto; }
 
+/* ---------------------------------------------------------------- life log */
+
+.stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(150px, 100%), 1fr)); gap: var(--space-3); margin-bottom: var(--space-5); }
+.stat { background: var(--color-card); border: 1px solid var(--color-rule); border-radius: var(--radius-lg); padding: var(--space-3); display: grid; gap: var(--space-1); min-width: 0; }
+.stat-label { font-size: var(--text-sm); color: var(--color-ink-2); font-weight: 550; }
+.stat-value { font-size: var(--text-xl); font-weight: 650; letter-spacing: -0.015em; font-variant-numeric: tabular-nums; }
+.stat-unit { font-size: var(--text-sm); font-weight: 500; color: var(--color-ink-2); }
+.meter { height: 6px; border-radius: 3px; background: var(--color-lane); overflow: hidden; }
+.meter > span { display: block; height: 100%; background: var(--color-accent); border-radius: 3px; }
+.log-form { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(130px, 100%), 1fr)); gap: var(--space-3); margin-bottom: var(--space-3); }
+.log-form .field:first-child { grid-column: span 2; }
+
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: var(--space-4); margin-bottom: var(--space-5); }
+.chart { margin: 0; background: var(--color-card); border: 1px solid var(--color-rule); border-radius: var(--radius-lg); padding: var(--space-3) var(--space-4); min-width: 0; }
+.chart figcaption { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: var(--space-3); }
+.chart-title { font-size: var(--text-md); font-weight: 650; }
+.chart-plot { position: relative; height: 120px; }
+.chart-grid { position: absolute; inset: 0; border-bottom: 1px solid var(--color-rule-strong); background: linear-gradient(to top, transparent calc(50% - 0.5px), var(--color-rule) calc(50% - 0.5px), var(--color-rule) calc(50% + 0.5px), transparent calc(50% + 0.5px)); }
+.chart-col { position: absolute; top: 0; bottom: 0; padding: 0 1px; border: 0; background: none; cursor: pointer; display: flex; align-items: flex-end; justify-content: center; }
+.chart-col:hover, .chart-col:focus-visible { background: color-mix(in oklch, var(--color-accent) 7%, transparent); outline-offset: -2px; }
+.chart-bar { display: block; width: min(70%, 18px); background: var(--color-accent); border-radius: 4px 4px 0 0; opacity: 0.55; }
+.chart-col.is-selected .chart-bar { opacity: 1; }
+.chart-target { position: absolute; left: 0; right: 0; border-top: 2px dashed var(--color-ink-3); pointer-events: none; }
+.chart-target span { position: absolute; right: 0; bottom: 2px; font-size: var(--text-xs); color: var(--color-ink-2); background: var(--color-card); padding: 0 4px; border-radius: var(--radius-sm); }
+.chart-tip { position: absolute; top: -6px; transform: translate(-50%, -100%); background: var(--color-ink); color: var(--color-paper); font-size: var(--text-xs); padding: 3px 8px; border-radius: var(--radius-sm); white-space: nowrap; pointer-events: none; z-index: 2; }
+.chart-axis { display: flex; justify-content: space-between; margin-top: var(--space-1); font-variant-numeric: tabular-nums; }
+.chart-table summary { cursor: pointer; color: var(--color-ink-2); margin-top: var(--space-2); }
+.chart-table table { width: 100%; border-collapse: collapse; margin-top: var(--space-2); }
+.chart-table td, .chart-table th { text-align: left; padding: 2px 0; border-bottom: 1px solid var(--color-rule); font-variant-numeric: tabular-nums; }
+
 /* ---------------------------------------------------------------- settings */
 
 .panel { border: 1px solid var(--color-rule); border-radius: var(--radius-lg); background: var(--color-card); padding: var(--space-4); margin-bottom: var(--space-5); }
