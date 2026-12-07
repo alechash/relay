@@ -834,6 +834,29 @@ describe("relay", () => {
     await ok("DELETE", `/tokens/${bot.id}`);
   });
 
+  test("#58 status categories: explicit per column, cross-board filter, defaults and backfill", async () => {
+    const b1 = await ok("POST", "/boards", { body: { name: "Cat A" } });
+    assert.deepEqual(b1.columns.map((c) => c.category), ["backlog", "todo", "in_progress", "done"]);
+    const b2 = await ok("POST", "/boards", { body: { name: "Cat B", columns: ["Inbox", "Working on it", { name: "Stuck", category: "blocked" }, { name: "Shipped", is_done: true }] } });
+    assert.deepEqual(b2.columns.map((c) => c.category), [null, null, "blocked", "done"], "never inferred from names; done columns get the done category");
+    const working = b2.columns.find((c) => c.name === "Working on it");
+    await ok("PATCH", `/columns/${working.id}`, { body: { category: "in_progress" } });
+    assert.equal((await call("PATCH", `/columns/${working.id}`, { body: { category: "wip" } })).status, 422);
+
+    await ok("POST", "/cards/batch", { body: { cards: [{ board_id: b1.id, title: "cat1", status: "Doing" }, { board_id: b2.id, title: "cat2", status: "Working on it" }, { board_id: b2.id, title: "cat3", status: "Stuck" }, { board_id: b2.id, title: "cat4", status: "Inbox" }] } });
+    let r = await ok("GET", "/search?q=cat&status_category=in_progress&sort_by=number");
+    assert.deepEqual(r.cards.map((c) => c.title), ["cat1", "cat2"]);
+    assert.equal(r.cards[0].status_category, "in_progress");
+    r = await ok("GET", "/search?q=cat&status_category=blocked,uncategorized&sort_by=number");
+    assert.deepEqual(r.cards.map((c) => c.title), ["cat3", "cat4"]);
+
+    const col = await ok("POST", `/boards/${b2.id}/columns`, { body: { name: "Archive", category: "done" } });
+    assert.equal(col.is_done, true, "done category implies a done column");
+    const ev = (await ok("GET", `/events?entity_id=${working.id}&limit=1`)).events[0];
+    await ok("POST", `/events/${ev.id}/revert`, { body: {} });
+    assert.equal((await ok("GET", `/boards/${b2.id}`)).columns.find((c) => c.id === working.id).category, null);
+  });
+
   test("revoked tokens stop working", async () => {
     await ok("DELETE", `/tokens/${agentId}`);
     assert.equal((await call("GET", "/me", { token: agentToken })).status, 401);

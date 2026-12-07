@@ -647,6 +647,7 @@ function renderLane(col, activeCols) {
       h("h2", { class: "lane-name" }, col.name),
       h("span", { class: "lane-count" + (over ? " over" : ""), title: col.wip_limit ? `WIP limit ${col.wip_limit}` : null }, col.wip_limit ? `${active}/${col.wip_limit}` : String(active)),
       col.is_done ? h("span", { class: "lane-done", title: "Cards here count as done" }, "✓ done") : null,
+      col.category && col.category !== "done" ? h("span", { class: "lane-count", title: "Status category" }, col.category.replace("_", " ")) : null,
       col.archived ? h("span", { class: "status status-reverted" }, "Archived") : null,
       h("button", { class: "btn btn-ghost btn-sm btn-icon", "aria-label": `Column menu for ${col.name}`, html: ICONS.dots, onclick: (e) => { e.stopPropagation(); columnMenu(e.currentTarget, col, idx, activeCols); } }),
     ),
@@ -698,6 +699,24 @@ function columnMenu(anchor, col, idx, activeCols) {
     { label: "Rename…", run: async () => { const v = await dialog({ title: "Rename column", fields: [{ name: "name", label: "Name", value: col.name, required: true }] }); if (v?.name.trim()) patch({ name: v.name.trim() }); } },
     { label: "WIP limit…", run: async () => { const v = await dialog({ title: "WIP limit", fields: [{ name: "limit", label: "Max active cards (blank for none)", type: "number", min: 1, value: col.wip_limit ?? "" }] }); if (v) patch({ wip_limit: v.limit ? Number(v.limit) : null }); } },
     { label: col.is_done ? "Don't count as done" : "Cards here count as done", run: () => patch({ is_done: !col.is_done }) },
+    {
+      label: `Status category${col.category ? ` (${col.category.replace("_", " ")})` : ""}…`,
+      run: async () => {
+        const v = await dialog({
+          title: `Status category for “${col.name}”`,
+          fields: [
+            {
+              name: "category",
+              type: "select",
+              label: "Lets agents and filters find e.g. everything in progress across boards",
+              value: col.category ?? "",
+              options: [["", "None"], ["backlog", "Backlog"], ["todo", "To do"], ["in_progress", "In progress"], ["blocked", "Blocked"], ["done", "Done"]].map(([value, label]) => ({ value, label })),
+            },
+          ],
+        });
+        if (v) patch({ category: v.category || null });
+      },
+    },
     idx > 0 ? { label: "Move left", run: () => patch({ position: idx - 1 }) } : null,
     idx < activeCols.length - 1 ? { label: "Move right", run: () => patch({ position: idx + 1 }) } : null,
     "-",

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { ApiError } from "../lib/errors";
-import { AUTO_APPROVE_ACTIONS, isHuman } from "../context";
+import { AUTO_APPROVE_ACTIONS, isHuman, STATUS_CATEGORIES } from "../context";
 import { createBoard, getBoard, listBoards, updateBoard } from "../core/boards";
 import {
   addComment,
@@ -52,6 +52,10 @@ const cardFilters = z.object({
     .union([z.string().min(1).max(100), z.array(z.string().min(1).max(100)).min(1).max(20)])
     .optional()
     .describe("Column name(s), case-insensitive; a list matches any of them. Unknown names are rejected (422)"),
+  status_category: z
+    .union([z.enum([...STATUS_CATEGORIES, "uncategorized"]), z.array(z.enum([...STATUS_CATEGORIES, "uncategorized"])).min(1).max(6)])
+    .optional()
+    .describe("Cross-board status by the columns' explicit category (backlog, todo, in_progress, blocked, done); 'uncategorized' = columns without one. OR within the list"),
   label: z.string().min(1).max(64).optional().describe("Legacy single label; always required in addition to `labels`"),
   labels: z.array(z.string().min(1).max(64)).max(50).optional().describe("Empty array = no label filter"),
   label_mode: z.enum(["all", "any"]).optional().describe("How `labels` combine. Default all"),
@@ -125,7 +129,12 @@ export const operations: Operation[] = [
         .array(
           z.union([
             z.string().min(1).max(100),
-            z.object({ name: z.string().min(1).max(100), is_done: z.boolean().optional(), wip_limit: z.number().int().min(1).nullable().optional() }),
+            z.object({
+              name: z.string().min(1).max(100),
+              is_done: z.boolean().optional(),
+              wip_limit: z.number().int().min(1).nullable().optional(),
+              category: z.enum(STATUS_CATEGORIES).nullable().optional(),
+            }),
           ]),
         )
         .max(30)
@@ -185,6 +194,7 @@ export const operations: Operation[] = [
       position: index.optional(),
       wip_limit: z.number().int().min(1).nullable().optional(),
       is_done: z.boolean().optional().describe("Cards moved here are marked completed"),
+      category: z.enum(STATUS_CATEGORIES).nullable().optional().describe("Cross-board status category: backlog, todo, in_progress, blocked, done. Set explicitly; never inferred from the name"),
       reason,
     }),
     handler: (ctx, i) => createColumn(ctx, i),
@@ -203,6 +213,7 @@ export const operations: Operation[] = [
       position: index.optional(),
       wip_limit: z.number().int().min(1).nullable().optional(),
       is_done: z.boolean().optional(),
+      category: z.enum(STATUS_CATEGORIES).nullable().optional().describe("Cross-board status category: backlog, todo, in_progress, blocked, done. Set explicitly; never inferred from the name"),
       archived: z.boolean().optional(),
       move_cards_to: z.string().optional().describe("When archiving: column id to move remaining active cards into"),
       expected_version: expectedVersion,

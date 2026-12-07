@@ -15,6 +15,10 @@ export interface Actor {
   canSkipReview?: boolean;
 }
 
+/** Explicit, cross-board status categories a column can be tagged with (#58). Never inferred from names. */
+export const STATUS_CATEGORIES = ["backlog", "todo", "in_progress", "blocked", "done"] as const;
+export type StatusCategory = (typeof STATUS_CATEGORIES)[number];
+
 export const AUTO_APPROVE_ACTIONS = ["comment", "create", "update", "move", "complete", "archive", "structure", "all"] as const;
 export type AutoApproveAction = (typeof AUTO_APPROVE_ACTIONS)[number];
 

@@ -29,6 +29,7 @@ export function columnOut(r: any) {
     name: r.name as string,
     wip_limit: (r.wip_limit as number | null) ?? null,
     is_done: !!r.is_done,
+    category: (r.category as string | null) ?? null,
     position: r.position as number,
     archived: r.archived_at != null,
     archived_at: (r.archived_at as string | null) ?? null,

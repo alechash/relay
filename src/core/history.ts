@@ -278,7 +278,15 @@ export async function revertEvent(ctx: Ctx, input: { event_id: string; force?: b
       if (n && n.n > 0) throw conflict("Column has active cards; move them before reverting its creation");
       next = { ...row, archived_at: now };
     } else {
-      next = { ...row, name: before.name, wip_limit: before.wip_limit, is_done: before.is_done ? 1 : 0, position: before.position, archived_at: before.archived_at };
+      next = {
+        ...row,
+        name: before.name,
+        wip_limit: before.wip_limit,
+        is_done: before.is_done ? 1 : 0,
+        category: before.category ?? null,
+        position: before.position,
+        archived_at: before.archived_at,
+      };
     }
     const ev = eventStatement(
       ctx,
@@ -287,8 +295,10 @@ export async function revertEvent(ctx: Ctx, input: { event_id: string; force?: b
     );
     const res = await ctx.db.batch([
       ctx.db
-        .prepare(`UPDATE columns SET name = ?, wip_limit = ?, is_done = ?, position = ?, archived_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?`)
-        .bind(next.name, next.wip_limit, next.is_done, next.position, next.archived_at, now, row.id, row.version),
+        .prepare(
+          `UPDATE columns SET name = ?, wip_limit = ?, is_done = ?, category = ?, position = ?, archived_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?`,
+        )
+        .bind(next.name, next.wip_limit, next.is_done, next.category, next.position, next.archived_at, now, row.id, row.version),
       ev.stmt,
     ]);
     if (res[0].meta.changes === 0) throw conflict("Column was modified concurrently, retry");

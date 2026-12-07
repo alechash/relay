@@ -28,7 +28,7 @@ async function placeColumn(ctx: Ctx, boardId: string, excludeId: string | null, 
 
 export async function createColumn(
   ctx: Ctx,
-  input: { board_id: string; name: string; position?: number; wip_limit?: number | null; is_done?: boolean; reason?: string },
+  input: { board_id: string; name: string; position?: number; wip_limit?: number | null; is_done?: boolean; category?: string | null; reason?: string },
 ) {
   await getBoardRow(ctx, input.board_id);
   const stmts: D1PreparedStatement[] = [];
@@ -39,7 +39,8 @@ export async function createColumn(
     name: input.name,
     position: await placeColumn(ctx, input.board_id, null, input.position, stmts),
     wip_limit: input.wip_limit ?? null,
-    is_done: input.is_done ? 1 : 0,
+    is_done: input.is_done || input.category === "done" ? 1 : 0,
+    category: input.category ?? (input.is_done ? "done" : null),
     archived_at: null,
     created_at: now,
     updated_at: now,
@@ -47,8 +48,10 @@ export async function createColumn(
   };
   stmts.push(
     ctx.db
-      .prepare(`INSERT INTO columns (id, board_id, name, position, wip_limit, is_done, archived_at, created_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)`)
-      .bind(col.id, col.board_id, col.name, col.position, col.wip_limit, col.is_done, now, now),
+      .prepare(
+        `INSERT INTO columns (id, board_id, name, position, wip_limit, is_done, category, archived_at, created_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)`,
+      )
+      .bind(col.id, col.board_id, col.name, col.position, col.wip_limit, col.is_done, col.category, now, now),
     eventStatement(ctx, { entityType: "column", entityId: col.id, boardId: col.board_id, action: "create", after: columnOut(col), reason: input.reason }).stmt,
   );
   await ctx.db.batch(stmts);
@@ -62,6 +65,7 @@ export async function updateColumn(
     name?: string;
     wip_limit?: number | null;
     is_done?: boolean;
+    category?: string | null;
     position?: number;
     archived?: boolean;
     move_cards_to?: string;
@@ -81,6 +85,11 @@ export async function updateColumn(
   if (input.name !== undefined) next.name = input.name;
   if (input.wip_limit !== undefined) next.wip_limit = input.wip_limit;
   if (input.is_done !== undefined) next.is_done = input.is_done ? 1 : 0;
+  if (input.category !== undefined) {
+    next.category = input.category;
+    // Keep the two in step: the done category is a done column, unless the caller said otherwise.
+    if (input.is_done === undefined && input.category === "done") next.is_done = 1;
+  }
   if (input.position !== undefined) next.position = await placeColumn(ctx, row.board_id, row.id, input.position, pre);
 
   let action = "update";
@@ -141,8 +150,10 @@ export async function updateColumn(
 
   const after = columnOut({ ...next, updated_at: now, version: row.version + 1 });
   const update = ctx.db
-    .prepare(`UPDATE columns SET name = ?, wip_limit = ?, is_done = ?, position = ?, archived_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?`)
-    .bind(next.name, next.wip_limit, next.is_done, next.position, next.archived_at, now, row.id, row.version);
+    .prepare(
+      `UPDATE columns SET name = ?, wip_limit = ?, is_done = ?, category = ?, position = ?, archived_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?`,
+    )
+    .bind(next.name, next.wip_limit, next.is_done, next.category ?? null, next.position, next.archived_at, now, row.id, row.version);
   const ev = eventStatement(ctx, { entityType: "column", entityId: row.id, boardId: row.board_id, action, before, after, reason: input.reason }, true);
   const res = await ctx.db.batch([...pre, update, ev.stmt, ...stmts]);
   if (res[pre.length].meta.changes === 0) throw conflict("Column was modified concurrently, retry");

@@ -26,6 +26,8 @@ export interface CardFilters {
   board_id?: string;
   column_id?: string;
   status?: string | string[];
+  /** Explicit column categories; "uncategorized" matches columns without one. */
+  status_category?: string | string[];
   label?: string;
   labels?: string[];
   label_mode?: "any" | "all";
@@ -98,6 +100,14 @@ function buildWhere(f: CardFilters): { sql: string; args: unknown[] } {
     where.push(`lower(col.name) IN (${statuses.map(() => "lower(?)").join(", ")})`);
     args.push(...statuses);
   }
+  const cats = [...new Set(Array.isArray(f.status_category) ? f.status_category : f.status_category ? [f.status_category] : [])];
+  if (cats.length) {
+    const named = cats.filter((c) => c !== "uncategorized");
+    const parts: string[] = [];
+    if (named.length) parts.push(`col.category IN (${named.map(() => "?").join(", ")})`), args.push(...named);
+    if (cats.includes("uncategorized")) parts.push(`col.category IS NULL`);
+    where.push(`(${parts.join(" OR ")})`);
+  }
   const has = `EXISTS (SELECT 1 FROM json_each(c.labels) j WHERE lower(j.value) = lower(?))`;
   const label = f.label?.trim();
   if (label) where.push(has), args.push(label);
@@ -159,7 +169,7 @@ async function query(ctx: Ctx, f: CardFilters, defaultLimit: number) {
   const [rows, count] = await ctx.db.batch([
     ctx.db
       .prepare(
-        `SELECT c.*, col.name AS column_name, b.name AS board_name,
+        `SELECT c.*, col.name AS column_name, col.category AS column_category, b.name AS board_name,
           (SELECT COUNT(*) FROM events e WHERE e.card_id = c.id AND e.review_status = 'pending') AS pending_reviews
          ${from} ORDER BY ${orderBy(f)} LIMIT ? OFFSET ?`,
       )
@@ -201,6 +211,7 @@ export async function searchCards(ctx: Ctx, f: CardFilters & { detail?: "summary
         board_name: row.board_name as string,
         column_id: row.column_id as string,
         status: row.column_name as string,
+        status_category: (row.column_category as string | null) ?? null,
         labels: labels.map((l) => ({ name: l, ...labelColor(l, colors) })),
         priority: row.priority as string,
         assignee: (row.assignee as string | null) ?? null,

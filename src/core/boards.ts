@@ -6,10 +6,10 @@ import { positionAt, renumber } from "./positions";
 import { boardOut, cardOut, columnOut, type Board } from "./serialize";
 
 export const DEFAULT_COLUMNS = [
-  { name: "Backlog", is_done: false },
-  { name: "To do", is_done: false },
-  { name: "Doing", is_done: false },
-  { name: "Done", is_done: true },
+  { name: "Backlog", is_done: false, category: "backlog" },
+  { name: "To do", is_done: false, category: "todo" },
+  { name: "Doing", is_done: false, category: "in_progress" },
+  { name: "Done", is_done: true, category: "done" },
 ];
 
 export async function getBoardRow(ctx: Ctx, id: string) {
@@ -33,7 +33,7 @@ export async function listBoards(ctx: Ctx, opts: { include_archived?: boolean })
 
 export async function createBoard(
   ctx: Ctx,
-  input: { name: string; description?: string; columns?: (string | { name: string; is_done?: boolean; wip_limit?: number | null })[]; reason?: string },
+  input: { name: string; description?: string; columns?: (string | { name: string; is_done?: boolean; wip_limit?: number | null; category?: string | null })[]; reason?: string },
 ) {
   const now = nowIso();
   const last = await ctx.db.prepare(`SELECT MAX(position) AS p FROM boards`).first<{ p: number | null }>();
@@ -55,7 +55,8 @@ export async function createBoard(
       name: spec.name,
       position: (i + 1) * 1024,
       wip_limit: ("wip_limit" in spec ? spec.wip_limit : null) ?? null,
-      is_done: "is_done" in spec && spec.is_done ? 1 : 0,
+      is_done: ("is_done" in spec && spec.is_done) || ("category" in spec && spec.category === "done") ? 1 : 0,
+      category: ("category" in spec ? spec.category : null) ?? ("is_done" in spec && spec.is_done ? "done" : null),
       archived_at: null,
       created_at: now,
       updated_at: now,
@@ -65,7 +66,7 @@ export async function createBoard(
   // If the caller gave plain names, treat a final column called "Done" as the done column.
   if (input.columns && input.columns.every((c) => typeof c === "string") && cols.length > 0) {
     const lastCol = cols[cols.length - 1];
-    if (/^(done|complete|completed|finished|shipped)$/i.test(lastCol.name)) lastCol.is_done = 1;
+    if (/^(done|complete|completed|finished|shipped)$/i.test(lastCol.name)) (lastCol.is_done = 1), (lastCol.category = "done");
   }
   const stmts: D1PreparedStatement[] = [
     ctx.db
@@ -77,9 +78,9 @@ export async function createBoard(
     stmts.push(
       ctx.db
         .prepare(
-          `INSERT INTO columns (id, board_id, name, position, wip_limit, is_done, archived_at, created_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)`,
+          `INSERT INTO columns (id, board_id, name, position, wip_limit, is_done, category, archived_at, created_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)`,
         )
-        .bind(c.id, c.board_id, c.name, c.position, c.wip_limit, c.is_done, now, now),
+        .bind(c.id, c.board_id, c.name, c.position, c.wip_limit, c.is_done, c.category, now, now),
     );
     stmts.push(
       eventStatement(ctx, { entityType: "column", entityId: c.id, boardId: board.id, action: "create", after: columnOut(c), reason: input.reason }).stmt,

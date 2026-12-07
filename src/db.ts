@@ -218,6 +218,16 @@ const MIGRATIONS: { id: number; name: string; statements: string[] }[] = [
       `CREATE INDEX IF NOT EXISTS idx_logs_card ON logs(card_id) WHERE card_id IS NOT NULL`,
     ],
   },
+  {
+    id: 8,
+    name: "column_categories",
+    statements: [
+      `ALTER TABLE columns ADD COLUMN category TEXT`,
+      // Done columns were already explicitly flagged, so they map to the done category.
+      `UPDATE columns SET category = 'done' WHERE is_done = 1`,
+      `CREATE INDEX IF NOT EXISTS idx_columns_category ON columns(category)`,
+    ],
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;
