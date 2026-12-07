@@ -4,6 +4,9 @@ import { nowIso } from "../lib/util";
 import { getCardRow, writeCard } from "./cards";
 import { eventStatement } from "./events";
 import { revertLogEvent } from "./logs";
+import { revertRecord } from "./records";
+import { librarySpec } from "./library";
+import { habitSpec } from "./habits";
 import { boardOut, columnOut, commentOut, eventOut } from "./serialize";
 
 /**
@@ -343,6 +346,17 @@ export async function revertEvent(ctx: Ctx, input: { event_id: string; force?: b
     revertId = ev.id;
   } else if (e.entity_type === "log") {
     revertId = await revertLogEvent(ctx, e, before, after, input.force, opts);
+  } else if (e.entity_type === "library") {
+    revertId = await revertRecord(ctx, librarySpec, e, (b, row) => ({ ...row, kind: b.kind, name: b.name, aliases: JSON.stringify(b.aliases ?? []), data: JSON.stringify(b.data ?? {}), notes: b.notes ?? "" }), input.force, opts);
+  } else if (e.entity_type === "habit") {
+    revertId = await revertRecord(
+      ctx,
+      habitSpec,
+      e,
+      (b, row) => ({ ...row, name: b.name, description: b.description, schedule: b.schedule, times_per_week: b.times_per_week, weekdays: JSON.stringify(b.weekdays ?? []), target_value: b.target_value, unit: b.unit, position: b.position }),
+      input.force,
+      opts,
+    );
   } else {
     throw badRequest(`Events on ${e.entity_type} cannot be reverted`);
   }

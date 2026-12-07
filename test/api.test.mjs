@@ -1121,6 +1121,101 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     assert.ok(dump.log_settings);
   });
 
+  test("#64 library: save foods/meals/workouts, log by name or alias with servings", async () => {
+    const egg = await ok("POST", "/library", { body: { kind: "food", name: "Egg", data: { quantity: 1, unit: "large", calories: 72, protein_g: 6.3, fat_g: 4.8, micros: { choline_mg: 147 } } } });
+    assert.equal(egg.kind, "food");
+    assert.equal((await call("POST", "/library", { body: { kind: "food", name: "egg", data: { calories: 1 } } })).status, 409);
+    await ok("POST", "/library", {
+      body: { kind: "meal", name: "Usual breakfast", aliases: ["the usual"], data: { meal: "breakfast", items: [{ name: "Oats", calories: 300, protein_g: 10 }, { name: "Banana", calories: 105, carbs_g: 27 }] } },
+    });
+    const two = await ok("POST", "/logs/saved", { body: { name: "egg", servings: 2, date: "2026-06-01" } });
+    assert.equal(two.title, "Egg ×2");
+    assert.equal(two.data.totals.calories, 144);
+    assert.equal(two.data.items[0].quantity, 2);
+    assert.equal(two.data.totals.micros.choline_mg, 294);
+    const usual = await ok("POST", "/logs/saved", { body: { name: "The Usual", date: "2026-06-01" } });
+    assert.equal(usual.data.meal, "breakfast");
+    assert.equal(usual.data.totals.calories, 405);
+    assert.equal(usual.library_item.name, "Usual breakfast");
+    const miss = await call("POST", "/logs/saved", { body: { name: "Eggz" } });
+    assert.equal(miss.status, 404);
+
+    const wo = await ok("POST", "/logs/workout", { body: { date: "2026-06-01", type: "strength", exercises: [{ name: "Squat", sets: [{ reps: 5, weight: 100 }, { reps: 5, weight: 100 }] }] } });
+    const tpl = await ok("POST", "/library", { body: { name: "Leg day", from_log_id: wo.id } });
+    assert.equal(tpl.kind, "workout");
+    assert.equal(tpl.data.exercises[0].sets.length, 2);
+    const done = await ok("POST", "/logs/saved", { body: { name: "Leg day", date: "2026-06-02", duration_min: 55 } });
+    assert.equal(done.data.volume_kg, 1000);
+    assert.equal(done.data.duration_min, 55);
+
+    const lib = await ok("GET", "/library");
+    const eggNow = lib.items.find((x) => x.name === "Egg");
+    assert.equal(eggNow.use_count, 1);
+    await ok("PATCH", `/library/${egg.id}`, { body: { archived: true } });
+    assert.equal((await call("POST", "/logs/saved", { body: { name: "Egg" } })).status, 404);
+  });
+
+  test("#63 habits: schedules, check-ins upsert per day, streaks and due today", async () => {
+    await ok("PATCH", "/logs/settings", { body: { timezone: "UTC" } });
+    const med = await ok("POST", "/habits", { body: { name: "Meditate" } });
+    await ok("POST", "/habits", { body: { name: "Gym", schedule: "weekly", times_per_week: 3 } });
+    await ok("POST", "/habits", { body: { name: "Water", target_value: 8, unit: "glasses" } });
+    await ok("POST", "/habits", { body: { name: "Piano", schedule: "weekdays", weekdays: ["mon", "wed", "fri"] } });
+    assert.equal((await call("POST", "/habits", { body: { name: "Bad", schedule: "weekly" } })).status, 422);
+    assert.equal((await call("POST", "/habits", { body: { name: "meditate" } })).status, 409);
+
+    // Meditate: Jun 8-10 done (Mon-Wed), Jun 11 today not yet → streak 3 (today still open)
+    for (const d of ["2026-06-05", "2026-06-08", "2026-06-09", "2026-06-10"]) await ok("POST", "/habits/check", { body: { habit: "Meditate", date: d } });
+    let st = await ok("GET", "/habits?date=2026-06-11");
+    const m = st.habits.find((h) => h.name === "Meditate");
+    assert.equal(m.streak.current, 3);
+    assert.equal(m.today.due, true);
+    assert.equal(m.last_14.at(-2).done, true);
+
+    // Agents checking the same day twice don't double-count; done:false records a skip
+    const a = await ok("POST", "/habits/check", { body: { habit: med.id, date: "2026-06-11" } });
+    const b = await ok("POST", "/habits/check", { body: { habit: "meditate", date: "2026-06-11" } });
+    assert.equal(a.entry.id, b.entry.id);
+    assert.equal(b.entry.status, "unchanged");
+    assert.equal(b.habit.streak.current, 4);
+    assert.equal(b.habit.today.due, false);
+
+    // Target habit: accumulate glasses until the target is hit
+    await ok("POST", "/habits/check", { body: { habit: "Water", date: "2026-06-11", value: 5, add: true } });
+    let w = await ok("POST", "/habits/check", { body: { habit: "Water", date: "2026-06-11", value: 2, add: true } });
+    assert.equal(w.entry.data.value, 7);
+    assert.equal(w.habit.today.done, false);
+    w = await ok("POST", "/habits/check", { body: { habit: "Water", date: "2026-06-11", value: 1, add: true } });
+    assert.equal(w.entry.data.value, 8);
+    assert.equal(w.habit.today.done, true);
+
+    // Weekly 3x: last week (Jun 1-7) met; this week (from Jun 8) 2 so far → still due, streak counts last week
+    for (const d of ["2026-06-01", "2026-06-03", "2026-06-05", "2026-06-08", "2026-06-10"]) await ok("POST", "/habits/check", { body: { habit: "Gym", date: d } });
+    st = await ok("GET", "/habits?date=2026-06-11");
+    const g = st.habits.find((h) => h.name === "Gym");
+    assert.deepEqual(g.this_week, { done: 2, target: 3 });
+    assert.equal(g.today.due, true);
+    assert.equal(g.streak.current, 1);
+    assert.equal(g.streak.unit, "weeks");
+
+    // Weekdays: Thursday Jun 11 isn't scheduled for Piano
+    await ok("POST", "/habits/check", { body: { habit: "Piano", date: "2026-06-08" } });
+    await ok("POST", "/habits/check", { body: { habit: "Piano", date: "2026-06-10" } });
+    st = await ok("GET", "/habits?date=2026-06-11");
+    const p = st.habits.find((h) => h.name === "Piano");
+    assert.equal(p.today.scheduled, false);
+    assert.equal(p.today.due, false);
+    assert.equal(p.streak.current, 2);
+
+    // Habit definitions are history events and can be reverted
+    const upd = await ok("PATCH", `/habits/${med.id}`, { body: { name: "Meditate 10 min" } });
+    assert.equal(upd.name, "Meditate 10 min");
+    const ev = (await ok("GET", `/events?entity_id=${med.id}&limit=1`)).events[0];
+    assert.equal(ev.entity_type, "habit");
+    await ok("POST", `/events/${ev.id}/revert`, { body: {} });
+    assert.ok((await ok("GET", "/habits")).habits.some((h) => h.name === "Meditate"));
+  });
+
   test("revoked tokens stop working", async () => {
     await ok("DELETE", `/tokens/${agentId}`);
     assert.equal((await call("GET", "/me", { token: agentToken })).status, 401);
