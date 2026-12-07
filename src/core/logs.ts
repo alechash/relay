@@ -259,7 +259,7 @@ export interface LogInput {
   notes?: string;
   tags?: string[];
   card_id?: string | null;
-  /** Where the entry came from (e.g. "nori", "csv", "habit"). With external_id, makes writes upserts. */
+  /** Where the entry came from (e.g. "apple_health", "csv", "habit"). With external_id, makes writes upserts. */
   source?: string;
   /** Stable id in the source system: re-sending the same (source, external_id) updates instead of duplicating. */
   external_id?: string;

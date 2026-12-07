@@ -54,7 +54,7 @@ const labels = z.array(z.string().min(1).max(64)).max(50);
 /** Options shared by every single-entry log tool (#65). */
 const logWriteOpts = {
   idempotency_key: z.string().min(1).max(200).optional().describe("Retry-safe: a repeat with the same key returns the first result instead of logging twice"),
-  source: z.string().min(1).max(64).optional().describe("Where this came from, e.g. 'nori', 'apple_health'"),
+  source: z.string().min(1).max(64).optional().describe("Where this came from, e.g. 'apple_health', 'myfitnesspal'"),
   external_id: z.string().min(1).max(200).optional().describe("Stable id in the source: re-sending the same (source, external_id) updates instead of duplicating"),
   allow_duplicate: z.boolean().optional().describe("Log even if an identical entry exists within 10 minutes (otherwise 409 with duplicate_of)"),
 };
