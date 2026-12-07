@@ -9,7 +9,7 @@ import { collectRefs } from "./history";
 import { dispatchCardTransition } from "./webhooks";
 
 /** Fire outbound webhooks for a card change; never lets a webhook problem fail the write. */
-async function afterCardEvent(ctx: Ctx, eventId: string, action: string, before: any | null, after: any, reviewStatus?: string) {
+export async function afterCardEvent(ctx: Ctx, eventId: string, action: string, before: any | null, after: any, reviewStatus?: string) {
   try {
     await dispatchCardTransition(ctx, { eventId, action, before, after, reviewStatus });
   } catch (err) {
@@ -29,7 +29,7 @@ export async function getCardRow(ctx: Ctx, ref: string) {
   return row;
 }
 
-function normLabels(labels: string[]): string[] {
+export function normLabels(labels: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const l of labels) {

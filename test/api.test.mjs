@@ -1301,6 +1301,30 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     assert.equal(nope.data.error.code, -32002);
   });
 
+  test("batch tools handle 50 cards in one transaction with correct ordering", async () => {
+    const b = await ok("POST", "/boards", { body: { name: "Bulk", columns: ["A", "B"] } });
+    const cards = Array.from({ length: 50 }, (_, i) => ({ title: `bulk ${i}`, column: i % 2 ? "B" : "A", client_ref: `r${i}` }));
+    const res = await ok("POST", "/cards/batch", { body: { board_id: b.id, cards } });
+    assert.equal(res.succeeded, 50);
+    const nums = res.cards.map((c) => Number(c.ref.slice(1)));
+    assert.deepEqual(nums, [...nums].sort((x, y) => x - y), "numbers increase in input order");
+    assert.equal(new Set(nums).size, 50);
+    let full = await ok("GET", `/boards/${b.id}`);
+    assert.deepEqual(full.columns[0].cards.map((c) => c.title), cards.filter((_, i) => i % 2 === 0).map((c) => c.title));
+
+    // move all of A to the top of B, each at index 0 → reversed order, in one call
+    const aCards = full.columns[0].cards;
+    const mv = await ok("POST", "/cards/batch-update", { body: { updates: aCards.map((c) => ({ card_id: c.id, column: "B", position: 0 })), detail: "full" } });
+    assert.equal(mv.succeeded, 25);
+    assert.equal(mv.cards[0].column_name, "B");
+    assert.ok(Array.isArray(mv.cards[0].comments));
+    full = await ok("GET", `/boards/${b.id}`);
+    assert.equal(full.columns[0].cards.length, 0);
+    assert.deepEqual(full.columns[1].cards.slice(0, 25).map((c) => c.title), [...aCards].reverse().map((c) => c.title));
+    const hist = await ok("GET", `/cards/${aCards[0].id}/history`);
+    assert.equal(hist.events.at(-1).action, "move");
+  });
+
   test("revoked tokens stop working", async () => {
     await ok("DELETE", `/tokens/${agentId}`);
     assert.equal((await call("GET", "/me", { token: agentToken })).status, 401);
