@@ -1325,6 +1325,32 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     assert.equal(hist.events.at(-1).action, "move");
   });
 
+  test("#69 life-log entries are findable: search_everything, card-search hint, get_me pointer", async () => {
+    const snack = await ok("POST", "/logs/food", {
+      body: { meal: "snack", date: "2026-12-07", items: [{ name: "Banana", calories: 105, protein_g: 1.3 }, { name: "Granola", calories: 130, protein_g: 3 }], title: "Banana, Liquid IV, granola" },
+    });
+    for (const q of ["nutrition", "calories", "food", "granola", "snack banana"]) {
+      const r = await ok("GET", `/search/all?q=${encodeURIComponent(q)}&date_from=2026-12-07&date_to=2026-12-07`);
+      const hit = r.logs.items.find((x) => x.id === snack.id);
+      assert.ok(hit, `"${q}" should find the snack`);
+      assert.equal(hit.calories, 235);
+      assert.deepEqual(hit.items, ["Banana", "Granola"]);
+    }
+    const byDay = await ok("GET", "/search/all?date_from=2026-12-07&date_to=2026-12-07&types=logs");
+    assert.ok(byDay.logs.items.some((x) => x.id === snack.id));
+    assert.equal((await call("GET", "/search/all")).status, 400);
+
+    const cards = await ok("GET", "/search?q=granola");
+    assert.equal(cards.total, 0);
+    assert.ok(cards.also.life_log_matches >= 1);
+    assert.match(cards.also.hint, /search_everything/);
+
+    const me = await ok("GET", "/me");
+    assert.match(me.where_things_live.life_log, /list_logs/);
+    const init = await mcp(ADMIN, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    assert.match(init.data.result.instructions, /search_everything/);
+  });
+
   test("revoked tokens stop working", async () => {
     await ok("DELETE", `/tokens/${agentId}`);
     assert.equal((await call("GET", "/me", { token: agentToken })).status, 401);

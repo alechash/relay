@@ -39,7 +39,7 @@ import {
   updateLogSettings,
   workoutExercise,
 } from "../core/logs";
-import { listCards, listLabels, searchCards, updateLabel } from "../core/search";
+import { listCards, listLabels, searchCards, searchEverything, updateLabel } from "../core/search";
 import { approveChanges, getEvent, listEvents, listReviews, rejectChanges, revertEvent } from "../core/history";
 import { createToken, listTokens, revokeToken, updateToken } from "../core/tokens";
 import { SCHEMA_VERSION } from "../db";
@@ -115,6 +115,12 @@ export const operations: Operation[] = [
       via: ctx.via,
       session_id: ctx.sessionId,
       schema_version: SCHEMA_VERSION,
+      where_things_live: {
+        tasks: "Cards on boards: search_cards, get_board, get_card",
+        life_log: "Food, water, workouts, habit check-ins, body metrics, journal: list_logs, get_day, get_today, get_fitness_summary (not cards)",
+        everything: "search_everything searches cards, life-log entries, saved library items and habits at once",
+        start_here: "get_today",
+      },
     }),
   }),
 
@@ -275,6 +281,26 @@ export const operations: Operation[] = [
         label_mode: i.label_mode ?? i.label_match_mode,
         limit: i.limit ?? 25,
       }),
+  }),
+  op({
+    name: "search_everything",
+    method: "GET",
+    path: "/search/all",
+    tag: "Meta",
+    summary: "Search everything: cards, life-log entries (food, water, workouts, habits, metrics, journal), saved items and habits",
+    description:
+      "Use this when you don't know where something lives. Every term must match. Life-log entries match on title, notes, item names, meal, or a word for their kind " +
+      "('food', 'nutrition', 'calories', 'macros', 'workout', 'gym', 'water', 'weight', 'journal', …). Food results include calories and macros. " +
+      "date_from/date_to (inclusive, local days) narrow life-log entries; with a date range and no q you get everything logged on those days.",
+    access: "read",
+    input: z.object({
+      q: z.string().max(500).optional(),
+      date_from: date.optional(),
+      date_to: date.optional(),
+      types: z.array(z.enum(["cards", "logs", "library", "habits"])).max(4).optional().describe("Default all"),
+      limit: z.number().int().min(1).max(50).optional().describe("Per type, default 10"),
+    }),
+    handler: (ctx, i) => searchEverything(ctx, i),
   }),
   op({
     name: "create_card",

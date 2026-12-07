@@ -27,6 +27,7 @@ const VERSION = (() => {
 
 const INSTRUCTIONS = `Relay is the user's personal task tracker: boards contain ordered columns, columns contain ordered cards.
 - Cards can be referenced by id (crd_…) or by number ("#42" or "42").
+- Not sure where something is? search_everything covers cards, life-log entries (food, water, workouts, habits, metrics, journal), saved items and habits. Food/nutrition is in the life log, NOT on cards.
 - Call get_today first (or read the relay://today resource): it covers today's tasks, habits, nutrition vs targets and workouts in one go.
 - Log food/water/workouts with log_nutrition / log_water / log_workout, or log_saved for saved items (list_library); check habits with check_habit. Pass idempotency_key so retries never double-log.
 - Then list_boards / get_board to see the layout; use search_cards to find cards across boards (text, labels with label_mode all|any, status = column name(s), due ranges).

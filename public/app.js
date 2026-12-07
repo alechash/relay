@@ -1219,6 +1219,30 @@ function describe(e, refs, opts) {
       return [`created ${a.kind} token “${a.name}”`];
     case "token.revoke":
       return [`revoked token “${b.name}”`];
+    case "log.create":
+    case "log.update":
+    case "log.delete":
+    case "log.restore":
+    case "log.revert": {
+      const x = a.title ? a : b;
+      const verb = { create: "logged", update: "edited", delete: "deleted", restore: "restored", revert: "reverted" }[e.action];
+      const kcal = x.kind === "food" && x.data?.totals?.calories != null ? ` · ${fmtNum(x.data.totals.calories)} kcal` : "";
+      return [`${verb} ${x.kind} `, h("a", { href: `/log${x.date && x.date !== todayLocal() ? `?date=${x.date}` : ""}`, "data-link": true }, `“${short(x.title, 60)}”`), h("span", { class: "muted" }, ` · ${x.date}${kcal}`)];
+    }
+    case "habit.create":
+      return [`added habit “${a.name}”`];
+    case "habit.update":
+    case "habit.archive":
+    case "habit.restore":
+    case "habit.revert":
+      return [`${{ update: "updated", archive: "archived", restore: "restored", revert: "reverted" }[e.action]} habit “${(a.name || b.name)}”`];
+    case "library.create":
+      return [`saved ${a.kind} “${a.name}” to the library`];
+    case "library.update":
+    case "library.archive":
+    case "library.restore":
+    case "library.revert":
+      return [`${{ update: "updated", archive: "archived", restore: "restored", revert: "reverted" }[e.action]} library item “${(a.name || b.name)}”`];
     default:
       return [`${e.action} ${e.entity_type}`, ...cardLabel()];
   }
@@ -1305,7 +1329,7 @@ function renderEvent(e, refs, opts = {}) {
     : e.review.auto_approved
       ? h("span", { class: "status status-approved", title: e.review.note || "Auto-approved" }, "auto-approved")
       : e.review.status !== "none" ? h("span", { class: `status status-${e.review.status}`, title: e.review.reviewed_by ? `${e.review.status} by ${e.review.reviewed_by.name}${e.review.note ? `: ${e.review.note}` : ""}` : null }, e.review.status === "pending" ? "awaiting sign-off" : e.review.status) : null;
-  const revertable = state.me?.can_review && !e.reverted_by && e.action !== "revert" && ["card", "column", "board", "comment"].includes(e.entity_type) && !(e.entity_type === "comment" && e.action === "delete");
+  const revertable = state.me?.can_review && !e.reverted_by && e.action !== "revert" && ["card", "column", "board", "comment", "log", "library", "habit"].includes(e.entity_type) && !(e.entity_type === "comment" && e.action === "delete");
   const actions =
     e.review.status === "pending" && state.me?.can_review
       ? [h("button", { class: "btn btn-ok btn-sm", onclick: () => review("approve", { event_ids: [e.id] }) }, "Approve"), h("button", { class: "btn btn-danger btn-sm", onclick: () => review("reject", { event_ids: [e.id] }) }, "Reject & revert")]

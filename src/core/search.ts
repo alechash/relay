@@ -196,8 +196,9 @@ export async function listCards(ctx: Ctx, f: CardFilters) {
   };
 }
 
-export async function searchCards(ctx: Ctx, f: CardFilters & { detail?: "summary" | "full" }) {
-  if (f.detail === "full") return listCards(ctx, { ...f, limit: f.limit ?? 25 });
+export async function searchCards(ctx: Ctx, f: CardFilters & { detail?: "summary" | "full" }): Promise<any> {
+  const hint = await lifeLogHint(ctx, f);
+  if (f.detail === "full") return { ...(await listCards(ctx, { ...f, limit: f.limit ?? 25 })), ...(hint ? { also: hint } : {}) };
   const r = await query(ctx, f, 25);
   const colors = await labelColorOverrides(ctx);
   return {
@@ -225,6 +226,7 @@ export async function searchCards(ctx: Ctx, f: CardFilters & { detail?: "summary
     total: r.total,
     has_more: r.has_more,
     next_offset: r.next_offset,
+    ...(hint ? { also: hint } : {}),
   };
 }
 
@@ -327,4 +329,109 @@ export async function updateLabel(ctx: Ctx, input: { name: string; rename_to?: s
     out.hue = input.hue;
   }
   return { ...out, ...labelColor(out.name, await labelColorOverrides(ctx)) };
+}
+
+// ---------------------------------------------------------------- search everything (#69)
+
+/** Words people (and agents) use for a kind of life-log entry, so "nutrition" finds a snack titled "Banana". */
+const KIND_WORDS: Record<string, string[]> = {
+  food: ["food", "foods", "nutrition", "nutritional", "meal", "meals", "eat", "ate", "eating", "calorie", "calories", "kcal", "macro", "macros", "protein", "carbs", "carb", "fat", "snack", "snacks", "breakfast", "lunch", "dinner", "diet"],
+  water: ["water", "hydration", "hydrate", "drink", "drinks", "fluid", "fluids"],
+  workout: ["workout", "workouts", "exercise", "exercises", "gym", "training", "lift", "lifting", "run", "running", "cardio", "sets", "reps"],
+  habit: ["habit", "habits", "streak", "streaks"],
+  metric: ["metric", "metrics", "weight", "weigh", "body"],
+  journal: ["journal", "diary", "note", "notes", "mood"],
+};
+const kindsFor = (term: string) => Object.entries(KIND_WORDS).filter(([, words]) => words.includes(term.toLowerCase())).map(([k]) => k);
+const likeOf = (t: string) => `%${t.replace(/[\\%_]/g, (m) => "\\" + m)}%`;
+
+/** Life-log entries matching text terms: title, notes, data (item names, meal) or a kind word. */
+async function searchLogs(ctx: Ctx, input: { q?: string; date_from?: string; date_to?: string; kind?: string[]; limit?: number }) {
+  const where = [`deleted_at IS NULL`];
+  const args: unknown[] = [];
+  for (const t of (input.q ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 10)) {
+    const kinds = kindsFor(t);
+    const parts = [`title LIKE ? ESCAPE '\\'`, `notes LIKE ? ESCAPE '\\'`, `data LIKE ? ESCAPE '\\'`, `kind = lower(?)`];
+    args.push(likeOf(t), likeOf(t), likeOf(t), t);
+    if (kinds.length) parts.push(`kind IN (${kinds.map(() => "?").join(",")})`), args.push(...kinds);
+    where.push(`(${parts.join(" OR ")})`);
+  }
+  if (input.kind?.length) where.push(`kind IN (${input.kind.map(() => "?").join(",")})`), args.push(...input.kind);
+  if (input.date_from) where.push(`local_date >= ?`), args.push(input.date_from);
+  if (input.date_to) where.push(`local_date <= ?`), args.push(input.date_to);
+  const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
+  const w = where.join(" AND ");
+  const [rows, count] = await ctx.db.batch([
+    ctx.db.prepare(`SELECT * FROM logs WHERE ${w} ORDER BY occurred_at DESC LIMIT ?`).bind(...args, limit),
+    ctx.db.prepare(`SELECT COUNT(*) AS n FROM logs WHERE ${w}`).bind(...args),
+  ]);
+  return {
+    total: (count.results[0] as any).n as number,
+    items: (rows.results as any[]).map((r) => {
+      const d = parseJson<any>(r.data, {});
+      const t = d.totals ?? {};
+      return {
+        id: r.id as string,
+        kind: r.kind as string,
+        date: r.local_date as string,
+        occurred_at: r.occurred_at as string,
+        title: r.title as string,
+        by: r.created_by_name as string,
+        ...(r.kind === "food"
+          ? { meal: d.meal ?? null, items: (d.items ?? []).map((i: any) => i.name), calories: t.calories ?? null, protein_g: t.protein_g ?? null, carbs_g: t.carbs_g ?? null, fat_g: t.fat_g ?? null }
+          : r.kind === "water"
+            ? { amount_ml: d.amount_ml }
+            : r.kind === "workout"
+              ? { duration_min: d.duration_min ?? null, exercises: (d.exercises ?? []).map((e: any) => e.name), volume_kg: d.volume_kg ?? null }
+              : r.kind === "metric" || r.kind === "habit"
+                ? { name: d.name ?? d.habit, value: d.value ?? null, unit: d.unit ?? null, ...(r.kind === "habit" ? { done: d.done !== false } : {}) }
+                : {}),
+      };
+    }),
+  };
+}
+
+/**
+ * One search across everything Relay stores: cards, life-log entries (food, water, workouts,
+ * habits check-ins, metrics, journal, custom kinds), saved library items and habits.
+ */
+export async function searchEverything(ctx: Ctx, input: { q?: string; date_from?: string; date_to?: string; types?: string[]; limit?: number }) {
+  const types = new Set(input.types?.length ? input.types : ["cards", "logs", "library", "habits"]);
+  const limit = Math.min(Math.max(input.limit ?? 10, 1), 50);
+  if (!input.q?.trim() && !input.date_from && !input.date_to) throw badRequest("Give q, or a date range");
+  if (input.date_from && input.date_to && input.date_from > input.date_to) throw badRequest("date_from must be on or before date_to");
+  const out: Record<string, unknown> = { query: input.q ?? null, date_from: input.date_from ?? null, date_to: input.date_to ?? null };
+  if (types.has("logs")) out.logs = await searchLogs(ctx, { q: input.q, date_from: input.date_from, date_to: input.date_to, limit });
+  if (types.has("cards") && input.q?.trim()) {
+    const r = await searchCards(ctx, { q: input.q, archived: "all", limit, sort_by: "updated_at" });
+    out.cards = { total: r.total, items: r.cards };
+  }
+  const terms = (input.q ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 10);
+  if (types.has("library") && terms.length) {
+    const { results } = await ctx.db
+      .prepare(`SELECT id, kind, name, aliases FROM library WHERE archived_at IS NULL AND ${terms.map(() => `(name LIKE ? ESCAPE '\\' OR aliases LIKE ? ESCAPE '\\')`).join(" AND ")} LIMIT ?`)
+      .bind(...terms.flatMap((t) => [likeOf(t), likeOf(t)]), limit)
+      .all<any>();
+    out.library = results.map((r) => ({ id: r.id, kind: r.kind, name: r.name, aliases: parseJson<string[]>(r.aliases, []) }));
+  }
+  if (types.has("habits") && terms.length) {
+    const { results } = await ctx.db
+      .prepare(`SELECT id, name, schedule FROM habits WHERE archived_at IS NULL AND ${terms.map(() => `name LIKE ? ESCAPE '\\'`).join(" AND ")} LIMIT ?`)
+      .bind(...terms.map(likeOf), limit)
+      .all<any>();
+    out.habits = results;
+  }
+  return out;
+}
+
+/** For card searches: how many life-log entries match the same text, so agents learn to look there. */
+export async function lifeLogHint(ctx: Ctx, f: CardFilters) {
+  if (!f.q?.trim()) return null;
+  try {
+    const r = await searchLogs(ctx, { q: f.q, limit: 1 });
+    if (!r.total) return null;
+    return { life_log_matches: r.total, hint: "Food, water, workouts, habits and other life-log entries are not cards. Use search_everything (or list_logs / get_day) to read them." };
+  } catch {
+    return null;
+  }
 }
