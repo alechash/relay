@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -855,6 +855,87 @@ describe("relay", () => {
     const ev = (await ok("GET", `/events?entity_id=${working.id}&limit=1`)).events[0];
     await ok("POST", `/events/${ev.id}/revert`, { body: {} });
     assert.equal((await ok("GET", `/boards/${b2.id}`)).columns.find((c) => c.id === working.id).category, null);
+  });
+
+  test("#57 runner: signed webhook → claude → comment + move, failure labelled, no double runs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "relay-runner-"));
+    const fake = join(dir, "fake-claude.mjs");
+    writeFileSync(
+      fake,
+      `#!/usr/bin/env node
+const prompt = process.argv.at(-1);
+if (prompt.includes("Title: please fail")) { console.error("boom: tool denied"); process.exit(2); }
+console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split("\\n").find((l) => l.startsWith("Title:")) }));
+`,
+    );
+    chmodSync(fake, 0o755);
+    const b = await ok("POST", "/boards", { body: { name: "Runner", columns: ["Backlog", "Ready for Dev", "Review", "Done"] } });
+    const tok = await ok("POST", "/tokens", { body: { name: "Runner", kind: "agent" } });
+    const runnerPort = PORT + 50;
+    const hook = await ok("POST", "/webhooks", {
+      body: { kind: "outbound", name: "Runner", board_id: b.id, config: { url: `http://127.0.0.1:${runnerPort}/relay`, columns: ["Ready for Dev"] } },
+    });
+    const runner = spawn(process.execPath, ["runner/relay-runner.mjs"], {
+      env: {
+        ...process.env,
+        RELAY_URL: BASE,
+        RELAY_TOKEN: tok.token,
+        RELAY_WEBHOOK_SECRET: hook.secret,
+        PORT: String(runnerPort),
+        CLAUDE_BIN: fake,
+        CLAUDE_ARGS: "-p --output-format json",
+        RUNNER_STATE_FILE: join(dir, "seen.json"),
+        RUNNER_WORKDIR: dir,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let rlog = "";
+    runner.stdout.on("data", (d) => (rlog += d));
+    runner.stderr.on("data", (d) => (rlog += d));
+    const waitFor = async (fn, what) => {
+      const end = Date.now() + 10000;
+      while (Date.now() < end) {
+        const v = await fn();
+        if (v) return v;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      throw new Error(`timed out waiting for ${what}\n${rlog}`);
+    };
+    try {
+      await waitFor(() => fetch(`http://127.0.0.1:${runnerPort}/healthz`).then((r) => r.ok).catch(() => false), "runner start");
+      // unsigned requests are refused
+      assert.equal((await fetch(`http://127.0.0.1:${runnerPort}/relay`, { method: "POST", body: "{}" })).status, 401);
+
+      const good = await ok("POST", "/cards", { body: { board_id: b.id, title: "Add a README badge", description: "small change" } });
+      await ok("POST", `/cards/${good.id}/move`, { body: { column: "Ready for Dev" } });
+      const done = await waitFor(async () => {
+        const c = await ok("GET", `/cards/${good.id}`);
+        return c.column_name === "Review" && c;
+      }, "card to reach Review");
+      const bodies = done.comments.map((c) => c.body);
+      assert.ok(bodies[0].includes("picked this up"));
+      assert.ok(bodies.some((x) => x.includes("did it: Title: Add a README badge")));
+      assert.equal(done.updated_by.name, "Runner");
+
+      // redelivering the same event does not run it again
+      const [d] = (await ok("GET", `/webhooks/deliveries?webhook_id=${hook.id}`)).deliveries;
+      await ok("POST", `/webhooks/deliveries/${d.id}/retry`);
+      await new Promise((r) => setTimeout(r, 500));
+      assert.equal((await ok("GET", `/cards/${good.id}`)).comments.length, done.comments.length);
+
+      const bad = await ok("POST", "/cards", { body: { board_id: b.id, title: "please fail" } });
+      await ok("POST", `/cards/${bad.id}/move`, { body: { column: "Ready for Dev" } });
+      const failed = await waitFor(async () => {
+        const c = await ok("GET", `/cards/${bad.id}`);
+        return c.labels.includes("runner-failed") && c;
+      }, "failure label");
+      assert.equal(failed.column_name, "Ready for Dev");
+      assert.ok(failed.comments.some((c) => c.body.includes("boom: tool denied")));
+    } finally {
+      runner.kill("SIGTERM");
+      rmSync(dir, { recursive: true, force: true });
+      await ok("DELETE", `/tokens/${tok.id}`);
+    }
   });
 
   test("revoked tokens stop working", async () => {

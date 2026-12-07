@@ -106,6 +106,10 @@ Manage webhooks in Settings → Webhooks, or with the `*_webhook` operations. Ea
   - **Moving cards:** optionally moves the card per `on_open` / `on_ready_for_review` / `on_review_approved` / `on_changes_requested` / `on_merge` / `on_close` (column names).
   - **Scope:** limit with `repos` and the webhook's board.
 
+## Agent runner
+
+`runner/relay-runner.mjs` is a zero-dependency Node script. It receives outbound webhooks on your machine and runs Claude Code on cards that enter a column such as "Ready for Dev". It then comments the result back and moves the card to "Review". See [runner/README.md](runner/README.md).
+
 ## API
 
 - Human-readable reference: `https://<your-worker>/docs`
