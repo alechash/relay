@@ -1216,6 +1216,91 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     assert.ok((await ok("GET", "/habits")).habits.some((h) => h.name === "Meditate"));
   });
 
+  test("#66/#67/#62 day timeline, journal, progress, weekly report, get_today + MCP resources", async () => {
+    await ok("PATCH", "/logs/settings", { body: { timezone: "UTC", targets: { calories: 2000, protein_g: 150, water_ml: 2000 } } });
+    const today = new Date().toISOString().slice(0, 10);
+    const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+    const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+
+    // tasks + logs on the same day
+    const b = await ok("POST", "/boards", { body: { name: "Today board" } });
+    const t1 = await ok("POST", "/cards", { body: { board_id: b.id, title: "Ship it", column: "Doing", due_on: today } });
+    await ok("POST", "/cards", { body: { board_id: b.id, title: "Late thing", due_on: yesterday } });
+    await ok("POST", "/cards", { body: { board_id: b.id, title: "Tomorrow thing", due_on: tomorrow } });
+    const t2 = await ok("POST", "/cards", { body: { board_id: b.id, title: "Done today" } });
+    await ok("POST", `/cards/${t2.id}/move`, { body: { column: "Done" } });
+    await ok("POST", `/cards/${t1.id}/comments`, { body: { body: "halfway" } });
+    await ok("POST", "/logs/food", { body: { name: "Lunch bowl", calories: 700, protein_g: 45 } });
+    await ok("POST", "/logs/water", { body: { amount: 500 } });
+    await ok("POST", "/habits", { body: { name: "Read" } });
+
+    const j1 = await ok("POST", "/journal", { body: { text: "Good focus this morning.", mood: 4 } });
+    const j2 = await ok("POST", "/journal", { body: { text: "Afternoon slump." } });
+    assert.equal(j2.id, j1.id);
+    assert.equal(j2.data.text, "Good focus this morning.\n\nAfternoon slump.");
+    assert.equal(j2.data.mood, 4);
+
+    const day = await ok("GET", `/days/${today}`);
+    assert.ok(day.tasks.completed.some((c) => c.id === t2.id));
+    assert.ok(day.tasks.created.some((c) => c.id === t1.id));
+    assert.ok(day.tasks.commented.some((c) => c.id === t1.id));
+    assert.equal(day.journal.mood, 4);
+    assert.ok(day.timeline.some((x) => x.type === "log" && x.title === "Lunch bowl"));
+    assert.ok(day.timeline.some((x) => x.type === "task" && x.kind === "completed"));
+    assert.ok(day.timeline.every((x, i, a) => i === 0 || a[i - 1].at <= x.at), "chronological");
+    assert.equal((await call("GET", "/days/not-a-date")).status, 400);
+
+    const td = await ok("GET", "/today");
+    assert.equal(td.date, today);
+    assert.ok(td.tasks.overdue.some((c) => c.title === "Late thing"));
+    assert.ok(td.tasks.due_today.some((c) => c.title === "Ship it"));
+    assert.ok(td.tasks.due_tomorrow.some((c) => c.title === "Tomorrow thing"));
+    assert.ok(td.tasks.in_progress.some((c) => c.title === "Ship it"), "Doing has the in_progress category");
+    assert.ok(td.tasks.completed_today.some((c) => c.title === "Done today"));
+    assert.ok(td.habits.due.some((h) => h.name === "Read"));
+    assert.equal(td.nutrition.remaining.protein_g, Math.max(0, 150 - td.nutrition.so_far.protein_g));
+    assert.ok(td.water_ml >= 500);
+    assert.equal(td.journal.mood, 4);
+
+    // progress & weekly report
+    for (const [d, v] of [["2026-07-01", 82.0], ["2026-07-03", 81.6], ["2026-07-06", 81.4], ["2026-07-09", 81.0]]) {
+      await ok("POST", "/logs", { body: { kind: "metric", data: { name: "weight", value: v, unit: "kg" }, date: d } });
+    }
+    await ok("POST", "/logs/workout", { body: { date: "2026-07-06", exercises: [{ name: "Deadlift", sets: [{ reps: 5, weight: 140 }] }] } });
+    await ok("POST", "/logs/workout", { body: { date: "2026-07-08", duration_min: 40, exercises: [{ name: "Deadlift", sets: [{ reps: 3, weight: 150 }] }] } });
+    await ok("POST", "/logs/food", { body: { name: "Day food", calories: 2100, protein_g: 140, date: "2026-07-07" } });
+    const prog = await ok("GET", "/progress?date_from=2026-07-01&date_to=2026-07-12&metric=weight");
+    const w = prog.metrics[0];
+    assert.equal(w.name, "weight");
+    assert.equal(w.points, 4);
+    assert.equal(w.series[1].avg_7d, 81.8);
+    assert.equal(w.change, Math.round((w.latest.avg_7d - 82.0) * 10) / 10);
+    const dl = prog.personal_records.find((r) => r.exercise === "Deadlift");
+    assert.equal(dl.heaviest.weight_kg, 150);
+    assert.equal(dl.new_in_range, true);
+    const wk = prog.weekly.find((x) => x.week === "2026-07-06");
+    assert.equal(wk.workouts, 2);
+    assert.equal(wk.avg_calories, 2100);
+
+    const rep = await ok("GET", "/reports/weekly?week_of=2026-07-08");
+    assert.deepEqual(rep.week, { start: "2026-07-06", end: "2026-07-12" });
+    assert.ok(rep.highlights.some((h) => h.includes("2 workouts")));
+    assert.ok(rep.highlights.some((h) => h.includes("New record: Deadlift 150")));
+    assert.ok(rep.highlights.some((h) => h.startsWith("Weight (7-day avg)")));
+
+    // MCP resources
+    const init = await mcp(ADMIN, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    assert.ok(init.data.result.capabilities.resources);
+    const list = await mcp(ADMIN, { jsonrpc: "2.0", id: 2, method: "resources/list" }, init.session);
+    assert.ok(list.data.result.resources.some((r) => r.uri === "relay://today"));
+    const read = await mcp(ADMIN, { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "relay://today" } }, init.session);
+    assert.equal(JSON.parse(read.data.result.contents[0].text).date, today);
+    const dayRes = await mcp(ADMIN, { jsonrpc: "2.0", id: 4, method: "resources/read", params: { uri: `relay://day/${today}` } }, init.session);
+    assert.ok(JSON.parse(dayRes.data.result.contents[0].text).timeline.length);
+    const nope = await mcp(ADMIN, { jsonrpc: "2.0", id: 5, method: "resources/read", params: { uri: "relay://nope" } }, init.session);
+    assert.equal(nope.data.error.code, -32002);
+  });
+
   test("revoked tokens stop working", async () => {
     await ok("DELETE", `/tokens/${agentId}`);
     assert.equal((await call("GET", "/me", { token: agentToken })).status, 401);

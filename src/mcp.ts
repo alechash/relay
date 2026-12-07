@@ -27,7 +27,9 @@ const VERSION = (() => {
 
 const INSTRUCTIONS = `Relay is the user's personal task tracker: boards contain ordered columns, columns contain ordered cards.
 - Cards can be referenced by id (crd_…) or by number ("#42" or "42").
-- Start with list_boards / get_board to see the layout; use search_cards to find cards across boards (text, labels with label_mode all|any, status = column name(s), due ranges).
+- Call get_today first (or read the relay://today resource): it covers today's tasks, habits, nutrition vs targets and workouts in one go.
+- Log food/water/workouts with log_nutrition / log_water / log_workout, or log_saved for saved items (list_library); check habits with check_habit. Pass idempotency_key so retries never double-log.
+- Then list_boards / get_board to see the layout; use search_cards to find cards across boards (text, labels with label_mode all|any, status = column name(s), due ranges).
 - For many cards at once use batch_create_cards / batch_update_cards (up to 50, validated up front, idempotency_key for safe retries).
 - To tag safely alongside other agents use add_card_labels / remove_card_labels rather than replacing labels.
 - Always pass a short "reason" on every change: it is stored in the history and shown to the user when they sign off.
@@ -41,6 +43,13 @@ interface JsonRpcRequest {
   method: string;
   params?: any;
 }
+
+/** Read-only snapshots agents can attach as context. */
+const RESOURCES = [
+  { uri: "relay://today", name: "Today", description: "Tasks due/in progress, habits due, nutrition vs targets, workouts, journal: everything about today", op: { name: "get_today", args: {} } },
+  { uri: "relay://week", name: "This week", description: "Weekly report: this week vs last week with highlights", op: { name: "get_weekly_report", args: {} } },
+  { uri: "relay://habits", name: "Habits", description: "Habits with today's status and streaks", op: { name: "list_habits", args: {} } },
+];
 
 const rpcResult = (id: any, result: unknown) => ({ jsonrpc: "2.0", id, result });
 const rpcError = (id: any, code: number, message: string, data?: unknown) => ({ jsonrpc: "2.0", id, error: { code, message, ...(data ? { data } : {}) } });
@@ -101,7 +110,7 @@ async function handleMessage(ctx: Ctx, msg: JsonRpcRequest, newSession: { value:
       }
       return rpcResult(msg.id, {
         protocolVersion,
-        capabilities: { tools: { listChanged: false } },
+        capabilities: { tools: { listChanged: false }, resources: { listChanged: false, subscribe: false } },
         serverInfo: { name: "relay", title: "Relay task tracker", version: VERSION },
         instructions: INSTRUCTIONS,
       });
@@ -126,9 +135,25 @@ async function handleMessage(ctx: Ctx, msg: JsonRpcRequest, newSession: { value:
       }
     }
     case "resources/list":
-      return rpcResult(msg.id, { resources: [] });
+      return rpcResult(msg.id, { resources: RESOURCES.map(({ uri, name, description }) => ({ uri, name, description, mimeType: "application/json" })) });
     case "resources/templates/list":
-      return rpcResult(msg.id, { resourceTemplates: [] });
+      return rpcResult(msg.id, {
+        resourceTemplates: [{ uriTemplate: "relay://day/{date}", name: "A day", description: "One day's timeline (YYYY-MM-DD): tasks, log entries, habits, totals, journal", mimeType: "application/json" }],
+      });
+    case "resources/read": {
+      const uri = String(msg.params?.uri ?? "");
+      const fixed = RESOURCES.find((r) => r.uri === uri);
+      const day = /^relay:\/\/day\/(\d{4}-\d{2}-\d{2}|today)$/.exec(uri);
+      const target = fixed ? fixed.op : day ? { name: "get_day", args: { date: day[1] } } : null;
+      if (!target) return rpcError(msg.id, -32002, `Resource not found: ${uri}`);
+      const op = operationsByName.get(target.name)!;
+      try {
+        const data = await runOperation(ctx, op, target.args);
+        return rpcResult(msg.id, { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(data) }] });
+      } catch (err) {
+        return rpcError(msg.id, -32603, err instanceof ApiError ? err.message : "Failed to read resource");
+      }
+    }
     case "prompts/list":
       return rpcResult(msg.id, { prompts: [] });
     default:

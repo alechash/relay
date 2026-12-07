@@ -20,6 +20,7 @@ import { createWebhook, listDeliveries, listWebhooks, retryDelivery, updateWebho
 import { importLogs } from "../core/logimport";
 import { LIBRARY_KINDS, listLibrary, logSaved, saveToLibrary, updateLibraryItem } from "../core/library";
 import { checkHabit, createHabit, habitStatuses, SCHEDULES, updateHabit } from "../core/habits";
+import { getDay, getProgress, getToday, weeklyReport, writeJournal } from "../core/insights";
 import { withIdempotency } from "../core/batch";
 import {
   batchLog,
@@ -701,6 +702,73 @@ export const operations: Operation[] = [
     access: "human",
     input: z.object({ token_id: z.string() }),
     handler: (ctx, i) => revokeToken(ctx, i),
+  }),
+
+  // ------------------------------------------------------------------ today, days, progress (#62, #66, #67)
+  op({
+    name: "get_today",
+    method: "GET",
+    path: "/today",
+    tag: "Meta",
+    summary: "Everything about today in one call: tasks, habits, nutrition vs targets, workouts, journal",
+    description:
+      "Start here. Overdue / due today / due tomorrow / in-progress tasks (columns with status category in_progress) and tasks completed today; habits still due and done; nutrition so far with targets and what's remaining; water; workouts; " +
+      "metrics; today's journal; recent entries; and how many changes await sign-off. Also available as the MCP resource relay://today.",
+    access: "read",
+    input: z.object({}),
+    handler: (ctx) => getToday(ctx),
+  }),
+  op({
+    name: "get_day",
+    method: "GET",
+    path: "/days/{date}",
+    tag: "Life log",
+    summary: "One day's timeline: tasks completed/created/commented, every log entry, habits, totals, journal",
+    description: "Answers 'what did I do on Tuesday?'. date is YYYY-MM-DD in your time zone (or 'today').",
+    access: "read",
+    input: z.object({ date: z.string().describe("YYYY-MM-DD or 'today'") }),
+    handler: (ctx, i) => getDay(ctx, { date: i.date === "today" ? undefined : i.date }),
+  }),
+  op({
+    name: "write_journal",
+    method: "POST",
+    path: "/journal",
+    tag: "Life log",
+    summary: "Write in the day's journal (appends by default)",
+    description: "One journal entry per day. Text is appended to that day's entry unless append is false (replace). Optional mood 1-5.",
+    access: "write",
+    input: z.object({
+      text: z.string().min(1).max(20000),
+      date: date.optional(),
+      mood: z.number().int().min(1).max(5).optional(),
+      append: z.boolean().optional().describe("Default true"),
+      reason,
+    }),
+    handler: (ctx, i) => writeJournal(ctx, i),
+  }),
+  op({
+    name: "get_progress",
+    method: "GET",
+    path: "/progress",
+    tag: "Life log",
+    summary: "Longer-range progress: metric trends, weekly nutrition and training, personal records, habit completion",
+    description:
+      "Default range: the last 90 days. metrics: each metric (e.g. weight) as daily points with a 7-day trailing average and the change over the range (pass metric to pick one). " +
+      "weekly: per week (Mon start) average calories/protein over logged days, workouts, minutes, volume. personal_records: heaviest set and best estimated 1RM per exercise (all time; new_in_range flags recent ones). habits: completion rate.",
+    access: "read",
+    input: z.object({ date_from: date.optional(), date_to: date.optional(), metric: z.string().max(64).optional() }),
+    handler: (ctx, i) => getProgress(ctx, i),
+  }),
+  op({
+    name: "get_weekly_report",
+    method: "GET",
+    path: "/reports/weekly",
+    tag: "Life log",
+    summary: "This week vs last week, with highlights",
+    description: "Week = Monday–Sunday containing week_of (default today). Nutrition vs targets, training, weight trend, habit completion, tasks completed, new personal records, and plain-language highlights.",
+    access: "read",
+    input: z.object({ week_of: date.optional() }),
+    handler: (ctx, i) => weeklyReport(ctx, i),
   }),
 
   // ------------------------------------------------------------------ life log (#61)
