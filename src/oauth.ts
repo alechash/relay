@@ -186,7 +186,7 @@ async function consentPage(req: Request, env: Env, p: AuthzParams, client: any, 
         <button class="btn" name="decision" value="deny" formnovalidate>Deny</button>
         <button class="btn btn-primary" name="decision" value="approve">Approve</button>
       </div>
-      <p class="xs faint" style="margin:0">Requested by ${esc(origin)}/oauth · client ${esc(client.id)}</p>
+      <p class="xs faint" style="margin:0">Relay at ${esc(origin)} · client ${esc(client.id)}</p>
     </form>`,
   );
 }

@@ -171,7 +171,6 @@ label.field { display: grid; gap: var(--space-1); font-size: var(--text-sm); col
 }
 .brand { display: flex; align-items: center; gap: var(--space-2); font-weight: 650; letter-spacing: -0.01em; color: var(--color-ink); text-decoration: none; }
 .brand svg { width: 18px; height: 18px; }
-.board-switch { max-width: 220px; height: 30px; font-weight: 550; }
 .nav { display: flex; gap: var(--space-1); margin-left: auto; }
 .nav a {
   display: inline-flex; align-items: center; gap: var(--space-2);
@@ -191,6 +190,29 @@ label.field { display: grid; gap: var(--space-1); font-size: var(--text-sm); col
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--space-4); margin-bottom: var(--space-5); flex-wrap: wrap; }
 .page-head h1 { font-size: var(--text-xl); font-weight: 650; letter-spacing: -0.015em; }
 .page-head p { margin: var(--space-1) 0 0; }
+
+.subnav {
+  display: flex; align-items: center; gap: var(--space-1); padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--color-rule); background: var(--color-paper);
+  overflow-x: auto; scrollbar-width: thin;
+}
+.subnav a {
+  display: inline-flex; align-items: center; gap: var(--space-2); flex: none;
+  height: 28px; padding: 0 var(--space-3); border-radius: var(--radius-md);
+  color: var(--color-ink-2); text-decoration: none; font-size: var(--text-md); font-weight: 500; white-space: nowrap;
+}
+.subnav a:hover { background: var(--color-lane); color: var(--color-ink); }
+.subnav a[aria-current="page"] { background: var(--color-lane); color: var(--color-ink); font-weight: 600; }
+.subnav .btn { flex: none; margin-left: var(--space-1); }
+
+.board-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); gap: var(--space-3); }
+.board-tile {
+  display: grid; gap: var(--space-1); padding: var(--space-4); min-width: 0;
+  background: var(--color-card); border: 1px solid var(--color-rule); border-radius: var(--radius-lg);
+  color: var(--color-ink); text-decoration: none; transition: border-color var(--dur-fast) var(--ease-out);
+}
+.board-tile:hover { border-color: var(--color-rule-strong); }
+.board-tile-name { font-weight: 650; font-size: var(--text-base); overflow-wrap: anywhere; }
 
 /* ---------------------------------------------------------------- board */
 
@@ -490,11 +512,11 @@ label.field { display: grid; gap: var(--space-1); font-size: var(--text-sm); col
   :root { --lane-w: 84vw; }
   .topbar { padding: 0 var(--space-3); gap: var(--space-2); }
   .brand span { display: none; }
-  .board-switch { max-width: 40vw; }
   .nav { gap: 0; }
   .nav a { padding: 0 var(--space-2); gap: var(--space-1); }
   .nav .nav-label { display: none; }
   .nav .nav-icon { display: inline-flex; }
+  .subnav { padding: var(--space-2) var(--space-3); }
   .lanes { scroll-snap-type: x mandatory; padding: 0 var(--space-3) var(--space-6); gap: var(--space-2); }
   .lane { scroll-snap-align: start; }
   .board-head { padding: var(--space-3); }

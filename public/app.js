@@ -183,11 +183,12 @@ async function route() {
   if (path === "/activity") return showActivity();
   if (path === "/settings") return showSettings();
   if (path === "/log") return showLog();
+  if (path === "/boards") return showBoards();
   // home: last board or first board
   const last = localGet("relay:lastBoard");
   const target = state.boards.find((b) => b.id === last) || state.boards[0];
   if (target) return navigate(`/b/${target.id}`, { replace: true });
-  return showWelcome();
+  return navigate("/boards", { replace: true });
 }
 
 function localGet(k) {
@@ -251,50 +252,83 @@ async function softRefresh() {
   } else if (p === "/review") await showReview();
   else if (p === "/activity") await showActivity();
   else if (p === "/log") await showLog();
+  else if (p === "/boards") await showBoards();
 }
 
 // ------------------------------------------------------------------ shell
 
 function shell(active, ...content) {
   const app = document.getElementById("app");
-  const current = state.board ?? state.boards.find((b) => b.id === localGet("relay:lastBoard")) ?? null;
-  const boardSelect = h(
-    "select",
-    {
-      class: "select board-switch",
-      "aria-label": "Board",
-      onchange: async (e) => {
-        if (e.target.value === "__new") {
-          e.target.value = current?.id ?? "";
-          return newBoard();
-        }
-        navigate(`/b/${e.target.value}`);
-      },
-    },
-    !current ? h("option", { value: "" }, "Boards…") : null,
-    state.boards.map((b) => h("option", { value: b.id, selected: current?.id === b.id }, b.name)),
-    h("option", { value: "__new" }, "+ New board"),
-  );
   const nav = (href, label, key, ic, extra) =>
     h("a", { href, "data-link": true, "aria-label": label, title: label, "aria-current": active === key ? "page" : null }, h("span", { class: "nav-icon", html: ICONS[ic] }), h("span", { class: "nav-label" }, label), extra);
+  // Board links live only inside the Boards section, so boards aren't mistaken as the scope of Log, Settings, etc.
+  const inBoards = active === "boards";
+  const onBoard = location.pathname.startsWith("/b/") ? state.board?.id : null;
+  const subnav = inBoards
+    ? h(
+        "nav",
+        { class: "subnav", "aria-label": "Boards" },
+        h("a", { href: "/boards", "data-link": true, "aria-current": location.pathname === "/boards" ? "page" : null }, "All boards"),
+        state.boards.map((b) => h("a", { href: `/b/${b.id}`, "data-link": true, "aria-current": onBoard === b.id ? "page" : null }, b.name, b.pending_reviews ? h("span", { class: "count", title: "Awaiting sign-off" }, b.pending_reviews) : null)),
+        h("button", { class: "btn btn-ghost btn-sm", onclick: newBoard }, icon("plus"), "New board"),
+      )
+    : null;
   app.replaceChildren(
     h(
       "header",
       { class: "topbar" },
       h("a", { class: "brand", href: "/", "data-link": true, html: ICONS.logo + "<span>Relay</span>" }),
-      boardSelect,
       h(
         "nav",
         { class: "nav", "aria-label": "Main" },
-        nav(current ? `/b/${current.id}` : "/", "Board", "board", "board"),
-        nav("/review", "Sign-off", "review", "check", h("span", { class: "count", "data-pending": true, hidden: state.pending === 0, title: "Changes awaiting sign-off" }, String(state.pending))),
+        nav("/boards", "Boards", "boards", "board"),
         nav("/log", "Log", "log", "pulse"),
-        nav("/activity", "Activity", "activity", "clock"),
         nav("/settings", "Settings", "settings", "gear"),
+        nav("/review", "Sign-off", "review", "check", h("span", { class: "count", "data-pending": true, hidden: state.pending === 0, title: "Changes awaiting sign-off" }, String(state.pending))),
+        nav("/activity", "Activity", "activity", "clock"),
       ),
     ),
+    subnav,
     h("main", { id: "main" }, ...content),
     h("div", { id: "drawer-root" }),
+  );
+}
+
+async function showBoards() {
+  document.title = "Boards · Relay";
+  state.board = null;
+  let all;
+  try {
+    await refreshBoards();
+    all = (await api("GET", "/boards?include_archived=true")).boards;
+  } catch (err) {
+    return fail(err);
+  }
+  const archived = all.filter((b) => b.archived);
+  const tile = (b) =>
+    h(
+      "a",
+      { class: "board-tile", href: `/b/${b.id}`, "data-link": true },
+      h("span", { class: "board-tile-name" }, b.name),
+      b.description ? h("span", { class: "muted small" }, b.description) : null,
+      h(
+        "span",
+        { class: "faint xs" },
+        `${b.card_count} open card${b.card_count === 1 ? "" : "s"}`,
+        b.pending_reviews ? h("span", { class: "agent-tag", style: "margin-left: var(--space-2)" }, icon("bot"), `${b.pending_reviews} to sign off`) : null,
+      ),
+    );
+  shell(
+    "boards",
+    h(
+      "div",
+      { class: "page" },
+      h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "Boards"), h("p", { class: "muted" }, "Each board is its own set of columns and cards.")), h("button", { class: "btn btn-primary", onclick: newBoard }, icon("plus"), "New board")),
+      state.boards.length ? h("div", { class: "board-tiles" }, state.boards.map(tile)) : h("div", { class: "empty" }, h("h2", {}, "No boards yet"), h("p", {}, "A board holds columns of cards. Start with one for everything, and split it up later if you want."), h("button", { class: "btn btn-primary", onclick: newBoard }, "Create a board")),
+      archived.length
+        ? h("details", { class: "panel", style: "margin-top: var(--space-5)" }, h("summary", { style: "cursor:pointer; font-weight:650" }, `Archived boards (${archived.length})`), h("div", { class: "board-tiles", style: "margin-top: var(--space-3)" }, archived.map(tile)))
+        : null,
+    ),
   );
 }
 
@@ -413,18 +447,6 @@ document.addEventListener("keydown", (e) => {
 
 // ------------------------------------------------------------------ boards
 
-function showWelcome() {
-  state.board = null;
-  shell(
-    "board",
-    h(
-      "div",
-      { class: "page" },
-      h("div", { class: "empty" }, h("h2", {}, "No boards yet"), h("p", {}, "A board holds columns of cards. Start with one for everything, and split it up later if you want."), h("button", { class: "btn btn-primary", onclick: newBoard }, "Create a board")),
-    ),
-  );
-}
-
 async function newBoard() {
   const v = await dialog({
     title: "New board",
@@ -495,7 +517,7 @@ function renderBoardPage() {
     },
   });
   shell(
-    "board",
+    "boards",
     h(
       "div",
       { class: "board-head" },
