@@ -183,6 +183,9 @@ async function route() {
   if (path === "/activity") return showActivity();
   if (path === "/settings") return showSettings();
   if (path === "/log") return showLog();
+  if (path === "/log/habits") return showHabits();
+  if (path === "/log/library") return showLibrary();
+  if (path === "/log/progress") return showProgress();
   if (path === "/boards") return showBoards();
   // home: last board or first board
   const last = localGet("relay:lastBoard");
@@ -252,6 +255,9 @@ async function softRefresh() {
   } else if (p === "/review") await showReview();
   else if (p === "/activity") await showActivity();
   else if (p === "/log") await showLog();
+  else if (p === "/log/habits") await showHabits();
+  else if (p === "/log/library") await showLibrary();
+  else if (p === "/log/progress") await showProgress();
   else if (p === "/boards") await showBoards();
 }
 
@@ -264,7 +270,10 @@ function shell(active, ...content) {
   // Board links live only inside the Boards section, so boards aren't mistaken as the scope of Log, Settings, etc.
   const inBoards = active === "boards";
   const onBoard = location.pathname.startsWith("/b/") ? state.board?.id : null;
-  const subnav = inBoards
+  const logLinks = [["/log", "Day"], ["/log/habits", "Habits"], ["/log/library", "Library"], ["/log/progress", "Progress"]];
+  const subnav = active === "log"
+    ? h("nav", { class: "subnav", "aria-label": "Log" }, logLinks.map(([href, label]) => h("a", { href, "data-link": true, "aria-current": location.pathname === href ? "page" : null }, label)))
+    : inBoards
     ? h(
         "nav",
         { class: "subnav", "aria-label": "Boards" },
@@ -1597,14 +1606,14 @@ function parseExerciseLine(line) {
 }
 
 /** Single-series bar chart: thin bars, rounded data-ends on the baseline, optional target line, hover tooltips, table view. */
-function barChart({ title, days, value, unit, target, selected, onPick }) {
+function barChart({ title, days, value, unit, target, selected, onPick, caption, labelOf }) {
   const max = Math.max(target || 0, ...days.map(value), 1) * 1.1;
   const W = 100 / days.length;
   const tip = h("div", { class: "chart-tip", hidden: true, role: "status" });
   const bars = days.map((d, i) => {
     const v = value(d);
     const hPct = (v / max) * 100;
-    const label = `${new Date(d.date + "T12:00:00Z").toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}: ${fmtNum(v)} ${unit}`;
+    const label = `${labelOf ? labelOf(d) : new Date(d.date + "T12:00:00Z").toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}: ${fmtNum(v)} ${unit}`;
     const bar = h(
       "button",
       {
@@ -1636,7 +1645,7 @@ function barChart({ title, days, value, unit, target, selected, onPick }) {
   return h(
     "figure",
     { class: "chart" },
-    h("figcaption", {}, h("span", { class: "chart-title" }, title), h("span", { class: "faint xs" }, `last ${days.length} days`)),
+    h("figcaption", {}, h("span", { class: "chart-title" }, title), h("span", { class: "faint xs" }, caption ?? `last ${days.length} days`)),
     h("div", { class: "chart-plot" }, h("div", { class: "chart-grid" }), targetLine, bars, tip),
     h("div", { class: "chart-axis xs faint" }, h("span", {}, days[0].date.slice(5)), h("span", {}, days[days.length - 1].date.slice(5))),
     table,
@@ -1658,13 +1667,15 @@ async function showLog() {
     return fail(err);
   }
   const date = params.get("date") || todayLocal();
-  let day, trend, entries;
+  let day, trend, entries, dayView, library;
   try {
-    [day, trend, entries] = await Promise.all([
+    [day, trend, entries, dayView, library] = await Promise.all([
+      api("GET", `/days/${date}`),
+      api("GET", "/library").catch(() => ({ items: [] })),
       api("GET", `/logs/summary${qs({ date })}`),
       api("GET", `/logs/summary${qs({ date_from: shiftDate(date, -13), date_to: date })}`),
       api("GET", `/logs${qs({ date_from: date, date_to: date, order: "asc", limit: 200 })}`),
-    ]);
+    ]).then(([dv, lib, ...rest]) => [...rest, dv, lib]);
   } catch (err) {
     return fail(err);
   }
@@ -1703,13 +1714,26 @@ async function showLog() {
       fail(err);
     }
   };
-  const tabs = ["Food", "Water", "Workout", "Other"];
+  const tabs = ["Food", "Saved", "Water", "Workout", "Other"];
   let tab = params.get("add") || "Food";
   const field = (label, el) => h("label", { class: "field" }, label, el);
   const renderAdd = () => {
     const inp = (attrs) => h("input", { class: "input", ...attrs });
     let body;
-    if (tab === "Food") {
+    if (tab === "Saved") {
+      const items = library.items || [];
+      if (!items.length) body = h("p", { class: "faint small" }, "Nothing saved yet. Use “Save to library” on a food or workout entry below, or the Library tab.");
+      else {
+        const sel = h("select", { class: "select" }, items.map((it) => h("option", { value: it.id }, `${it.name} · ${it.kind}`)));
+        const servings = inp({ type: "number", min: 0.25, step: 0.25, value: 1 });
+        body = h(
+          "form",
+          { onsubmit: (e) => { e.preventDefault(); post("/logs/saved", { item_id: sel.value, servings: Number(servings.value) || 1 }); } },
+          h("div", { class: "log-form" }, field("Saved item", sel), field("Servings", servings)),
+          h("button", { class: "btn btn-primary", type: "submit" }, "Log it"),
+        );
+      }
+    } else if (tab === "Food") {
       const f = { name: inp({ required: true, placeholder: "Chicken burrito" }), meal: h("select", { class: "select" }, ["", "breakfast", "lunch", "dinner", "snack", "drink"].map((m) => h("option", { value: m }, m || "—"))), calories: inp({ type: "number", min: 0, placeholder: "kcal" }), protein_g: inp({ type: "number", min: 0, step: "any" }), carbs_g: inp({ type: "number", min: 0, step: "any" }), fat_g: inp({ type: "number", min: 0, step: "any" }) };
       body = h(
         "form",
@@ -1826,7 +1850,7 @@ async function showLog() {
     if (e.kind === "food") return [x.totals?.calories != null ? `${fmtNum(x.totals.calories)} kcal` : null, x.totals?.protein_g != null ? `${fmtNum(x.totals.protein_g, 1)} g protein` : null, x.meal].filter(Boolean).join(" · ");
     if (e.kind === "water") return `${fmtNum(x.amount_ml)} ml`;
     if (e.kind === "workout") return [x.duration_min ? `${fmtNum(x.duration_min)} min` : null, x.set_count ? `${x.set_count} sets` : null, x.volume_kg ? `${fmtNum(x.volume_kg)} kg volume` : null].filter(Boolean).join(" · ");
-    if (e.kind === "habit") return x.done === false ? "skipped" : "done";
+    if (e.kind === "habit") return x.value != null ? `${fmtNum(x.value, 1)}${x.unit ? " " + x.unit : ""}${x.done !== false ? " · done" : ""}` : x.done === false ? "skipped" : "done";
     return x.value != null ? `${x.value}${x.unit ? " " + x.unit : ""}` : "";
   };
   const entryRow = (e) =>
@@ -1838,6 +1862,23 @@ async function showLog() {
       h("span", { class: "muted small" }, describeEntry(e)),
       h("span", { class: "faint xs" }, new Date(e.occurred_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })),
       e.created_by.kind === "agent" ? actorBadge(e.created_by) : null,
+      e.kind === "food" || e.kind === "workout"
+        ? h("button", {
+            class: "btn btn-sm btn-ghost",
+            "aria-label": `Save ${e.title} to library`,
+            onclick: async () => {
+              const v = await dialog({ title: "Save to library", submit: "Save", fields: [{ name: "name", label: "Name", value: e.title, required: true }, { name: "aliases", label: "Other names (comma separated)", value: "" }] });
+              if (!v) return;
+              try {
+                await api("POST", "/library", { name: v.name.trim(), from_log_id: e.id, aliases: v.aliases.split(",").map((x) => x.trim()).filter(Boolean) });
+                toast(`Saved “${v.name.trim()}”`);
+                reload();
+              } catch (err) {
+                fail(err);
+              }
+            },
+          }, "Save")
+        : null,
       h("div", { class: "actions" }, h("button", { class: "btn btn-sm btn-ghost", "aria-label": `Edit ${e.title}`, onclick: () => editEntry(e) }, "Edit"), h("button", { class: "btn btn-sm btn-ghost", "aria-label": `Delete ${e.title}`, onclick: async () => { try { await api("DELETE", `/logs/${e.id}`); toast("Deleted", { action: { label: "Undo", run: async () => { await api("DELETE", `/logs/${e.id}?restore=true`); reload(); } } }); reload(); } catch (err) { fail(err); } } }, "Delete")),
     );
 
@@ -1875,6 +1916,8 @@ async function showLog() {
     })(),
   );
 
+  // The journal has its own panel on this page.
+  entries.entries = entries.entries.filter((e) => e.kind !== "journal");
   const kinds = [...new Set(entries.entries.map((e) => e.kind))];
   shell(
     "log",
@@ -1904,6 +1947,40 @@ async function showLog() {
         tile("Water", d.water_ml, "ml", t.water_ml),
         h("div", { class: "stat" }, h("div", { class: "stat-label" }, "Workouts"), h("div", { class: "stat-value" }, fmtNum(d.workouts.count), h("span", { class: "stat-unit" }, ` · ${fmtNum(d.workouts.minutes)} min`)), h("div", { class: "xs faint" }, d.workouts.volume_kg ? `${fmtNum(d.workouts.volume_kg)} kg volume` : " ")),
       ),
+      dayView.habits.length
+        ? h(
+            "section",
+            { class: "panel" },
+            h("div", { class: "section-title" }, "Habits", h("a", { href: "/log/habits", "data-link": true, class: "small", style: "margin-left:auto" }, "Manage")),
+            h(
+              "div",
+              { class: "habit-strip" },
+              dayView.habits.filter((x) => x.scheduled || x.done).map((x) =>
+                h(
+                  "button",
+                  {
+                    class: "habit-chip" + (x.done ? " is-done" : ""),
+                    "aria-pressed": x.done ? "true" : "false",
+                    title: x.target ? `${fmtNum(x.value ?? 0)} / ${x.target} ${x.unit || ""}` : x.done ? "Done (click to undo)" : "Mark done",
+                    onclick: async () => {
+                      try {
+                        if (x.target && !x.done) await api("POST", "/habits/check", { habit: x.id, date, value: 1, add: true });
+                        else await api("POST", "/habits/check", { habit: x.id, date, done: !x.done });
+                        reload();
+                      } catch (err) {
+                        fail(err);
+                      }
+                    },
+                  },
+                  h("span", { class: "habit-box", "aria-hidden": "true" }, x.done ? "✓" : ""),
+                  x.name,
+                  x.target ? h("span", { class: "faint xs" }, ` ${fmtNum(x.value ?? 0)}/${x.target}`) : null,
+                  x.streak ? h("span", { class: "faint xs" }, ` · ${x.streak}`) : null,
+                ),
+              ),
+            ),
+          )
+        : null,
       h("section", { class: "panel" }, h("h2", {}, "Add"), addBox),
       h(
         "section",
@@ -1912,8 +1989,44 @@ async function showLog() {
         entries.entries.length
           ? kinds.map((k) => h("div", {}, entries.entries.filter((e) => e.kind === k).map(entryRow)))
           : h("p", { class: "faint small", style: "margin-top: var(--space-2)" }, "Nothing logged yet for this day."),
-        d.habits.length || d.metrics.length ? null : null,
+        dayView.tasks.completed.length || dayView.tasks.created.length
+          ? h(
+              "div",
+              { style: "margin-top: var(--space-4)" },
+              h("div", { class: "section-title" }, "Tasks"),
+              dayView.tasks.completed.map((c) => h("div", { class: "token-row" }, h("span", { class: "status status-approved" }, "done"), h("a", { href: `/c/${c.ref.slice(1)}`, "data-link": true }, `${c.ref} ${c.title}`), h("span", { class: "faint xs" }, c.board))),
+              dayView.tasks.created.map((c) => h("div", { class: "token-row" }, h("span", { class: "label" }, "added"), h("a", { href: `/c/${c.ref.slice(1)}`, "data-link": true }, `${c.ref} ${c.title}`), h("span", { class: "faint xs" }, c.board))),
+            )
+          : null,
       ),
+      (() => {
+        const ta = h("textarea", { class: "textarea", rows: 4, placeholder: "How did today go?", value: dayView.journal?.text ?? "" });
+        const mood = h("select", { class: "select", "aria-label": "Mood", style: "width:auto" }, h("option", { value: "" }, "Mood"), [1, 2, 3, 4, 5].map((m) => h("option", { value: m, selected: dayView.journal?.mood === m }, `${m} · ${["rough", "meh", "okay", "good", "great"][m - 1]}`)));
+        return h(
+          "section",
+          { class: "panel" },
+          h("div", { class: "section-title" }, "Journal"),
+          ta,
+          h(
+            "div",
+            { class: "composer-actions", style: "margin-top: var(--space-2)" },
+            mood,
+            h("button", {
+              class: "btn btn-primary btn-sm",
+              onclick: async () => {
+                if (!ta.value.trim()) return;
+                try {
+                  await api("POST", "/journal", { text: ta.value, date, append: false, ...(mood.value ? { mood: Number(mood.value) } : {}) });
+                  toast("Saved");
+                } catch (err) {
+                  fail(err);
+                }
+              },
+            }, "Save"),
+            dayView.journal ? h("span", { class: "faint xs" }, "updated ", timeEl(dayView.journal.updated_at)) : null,
+          ),
+        );
+      })(),
       h(
         "div",
         { class: "charts" },
@@ -1921,6 +2034,374 @@ async function showLog() {
         barChart({ title: "Water", days: trend.days, value: (x) => x.water_ml || 0, unit: "ml", target: t.water_ml, selected: date, onPick: go }),
       ),
       settingsBox,
+    ),
+  );
+}
+
+// ------------------------------------------------------------------ habits page (#63)
+
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+async function showHabits() {
+  document.title = "Habits · Relay";
+  let data;
+  try {
+    data = await api("GET", "/habits");
+  } catch (err) {
+    return fail(err);
+  }
+  const reload = () => showHabits();
+  const schedLabel = (x) => (x.schedule === "weekly" ? `${x.times_per_week}× a week` : x.schedule === "weekdays" ? x.weekdays.map((n) => DAYS[n]).join(", ") : "Every day");
+  const row = (x) =>
+    h(
+      "div",
+      { class: "habit-row" },
+      h(
+        "button",
+        {
+          class: "habit-chip" + (x.today.done ? " is-done" : ""),
+          "aria-pressed": x.today.done ? "true" : "false",
+          onclick: async () => {
+            try {
+              if (x.target_value && !x.today.done) await api("POST", "/habits/check", { habit: x.id, value: 1, add: true });
+              else await api("POST", "/habits/check", { habit: x.id, done: !x.today.done });
+              reload();
+            } catch (err) {
+              fail(err);
+            }
+          },
+        },
+        h("span", { class: "habit-box", "aria-hidden": "true" }, x.today.done ? "✓" : ""),
+        x.name,
+      ),
+      h("span", { class: "muted small" }, schedLabel(x), x.target_value ? ` · target ${x.target_value} ${x.unit || ""}` : ""),
+      h("span", { class: "small" }, h("strong", {}, x.streak.current), ` ${x.streak.unit} streak`, h("span", { class: "faint" }, ` · best ${x.streak.best}`)),
+      x.schedule === "weekly" ? h("span", { class: "faint xs" }, `${x.this_week.done}/${x.this_week.target} this week`) : null,
+      h(
+        "div",
+        { class: "habit-dots", "aria-label": "Last 14 days" },
+        x.last_14.map((dd) => h("span", { class: "dot" + (dd.done ? " is-done" : "") + (dd.scheduled ? "" : " is-off"), title: `${dd.date}: ${dd.done ? "done" : dd.scheduled ? "not done" : "not scheduled"}` })),
+      ),
+      h(
+        "div",
+        { class: "actions" },
+        h("button", {
+          class: "btn btn-sm btn-ghost",
+          onclick: async () => {
+            if (!(await confirmDialog(`Archive “${x.name}”? Its history stays.`, "Archive"))) return;
+            await api("PATCH", `/habits/${x.id}`, { archived: true }).catch(fail);
+            reload();
+          },
+        }, "Archive"),
+      ),
+    );
+  const f = {
+    name: h("input", { class: "input", required: true, placeholder: "Meditate" }),
+    schedule: h("select", { class: "select" }, h("option", { value: "daily" }, "Every day"), h("option", { value: "weekdays" }, "Specific days"), h("option", { value: "weekly" }, "N times a week")),
+    times: h("input", { class: "input", type: "number", min: 1, max: 7, value: 3 }),
+    days: h("input", { class: "input", placeholder: "mon, wed, fri" }),
+    target: h("input", { class: "input", type: "number", min: 0, step: "any", placeholder: "optional" }),
+    unit: h("input", { class: "input", placeholder: "glasses, min…" }),
+  };
+  shell(
+    "log",
+    h(
+      "div",
+      { class: "page" },
+      h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "Habits"), h("p", { class: "muted" }, "Check in here, on the Day page, or through any agent with check_habit. One check-in per habit per day."))),
+      data.habits.length ? h("section", { class: "panel" }, data.habits.map(row)) : h("div", { class: "empty" }, h("h2", {}, "No habits yet"), h("p", {}, "Add one below. Agents can check habits in for you.")),
+      h(
+        "section",
+        { class: "panel" },
+        h("h2", {}, "New habit"),
+        h(
+          "form",
+          {
+            style: "margin-top: var(--space-3)",
+            onsubmit: async (e) => {
+              e.preventDefault();
+              const schedule = f.schedule.value;
+              try {
+                await api("POST", "/habits", {
+                  name: f.name.value.trim(),
+                  schedule,
+                  ...(schedule === "weekly" ? { times_per_week: Number(f.times.value) } : {}),
+                  ...(schedule === "weekdays" ? { weekdays: f.days.value.split(/[,\s]+/).filter(Boolean) } : {}),
+                  ...(f.target.value ? { target_value: Number(f.target.value), unit: f.unit.value.trim() || null } : {}),
+                });
+                reload();
+              } catch (err) {
+                fail(err);
+              }
+            },
+          },
+          h(
+            "div",
+            { class: "log-form" },
+            h("label", { class: "field" }, "Name", f.name),
+            h("label", { class: "field" }, "Schedule", f.schedule),
+            h("label", { class: "field" }, "Times a week", f.times),
+            h("label", { class: "field" }, "Days", f.days),
+            h("label", { class: "field" }, "Target per day", f.target),
+            h("label", { class: "field" }, "Unit", f.unit),
+          ),
+          h("button", { class: "btn btn-primary", type: "submit" }, "Add habit"),
+        ),
+      ),
+    ),
+  );
+}
+
+// ------------------------------------------------------------------ library page (#64)
+
+async function showLibrary() {
+  document.title = "Library · Relay";
+  let data;
+  try {
+    data = await api("GET", "/library");
+  } catch (err) {
+    return fail(err);
+  }
+  const reload = () => showLibrary();
+  const summary = (it) => {
+    if (it.kind === "workout") return [it.data.type, it.data.duration_min ? `${it.data.duration_min} min` : null, `${(it.data.exercises || []).length} exercises`].filter(Boolean).join(" · ");
+    const items = it.kind === "food" ? [it.data] : it.data.items || [];
+    const sum = (k) => items.reduce((a, x) => a + (x[k] || 0), 0);
+    return [`${fmtNum(sum("calories"))} kcal`, `${fmtNum(sum("protein_g"), 1)} g protein`, it.kind === "food" && it.data.quantity ? `per ${it.data.quantity} ${it.data.unit || ""}` : it.kind === "meal" ? `${items.length} items` : null].filter(Boolean).join(" · ");
+  };
+  const row = (it) =>
+    h(
+      "div",
+      { class: "token-row" },
+      h("span", { class: "label" }, it.kind),
+      h("span", { class: "name" }, it.name),
+      it.aliases.length ? h("span", { class: "faint xs" }, `aka ${it.aliases.join(", ")}`) : null,
+      h("span", { class: "muted small" }, summary(it)),
+      h("span", { class: "faint xs" }, it.use_count ? `used ${it.use_count}×` : "not used yet"),
+      h(
+        "div",
+        { class: "actions" },
+        h("button", {
+          class: "btn btn-sm",
+          onclick: async () => {
+            const v = it.kind === "workout" ? {} : await dialog({ title: `Log ${it.name}`, submit: "Log", fields: [{ name: "servings", label: "Servings", type: "number", value: 1, min: 0.25 }] });
+            if (!v) return;
+            try {
+              await api("POST", "/logs/saved", { item_id: it.id, ...(v.servings ? { servings: Number(v.servings) } : {}) });
+              toast(`Logged ${it.name}`);
+              reload();
+            } catch (err) {
+              fail(err);
+            }
+          },
+        }, "Log"),
+        h("button", { class: "btn btn-sm btn-ghost", onclick: async () => { await api("PATCH", `/library/${it.id}`, { archived: true }).catch(fail); reload(); } }, "Archive"),
+      ),
+    );
+  const f = {
+    name: h("input", { class: "input", required: true, placeholder: "Greek yogurt" }),
+    quantity: h("input", { class: "input", type: "number", min: 0, step: "any", placeholder: "170" }),
+    unit: h("input", { class: "input", placeholder: "g" }),
+    calories: h("input", { class: "input", type: "number", min: 0, step: "any" }),
+    protein_g: h("input", { class: "input", type: "number", min: 0, step: "any" }),
+    carbs_g: h("input", { class: "input", type: "number", min: 0, step: "any" }),
+    fat_g: h("input", { class: "input", type: "number", min: 0, step: "any" }),
+  };
+  shell(
+    "log",
+    h(
+      "div",
+      { class: "page" },
+      h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "Library"), h("p", { class: "muted" }, "Saved foods, meals and workouts. Every agent logs them by name with the same numbers (log_saved)."))),
+      h("section", { class: "panel" }, data.items.length ? data.items.map(row) : h("p", { class: "faint small" }, "Nothing saved yet.")),
+      data.recent_unsaved.length
+        ? h(
+            "section",
+            { class: "panel" },
+            h("h2", {}, "Recently logged, not saved"),
+            data.recent_unsaved.map((r) =>
+              h(
+                "div",
+                { class: "token-row" },
+                h("span", { class: "label" }, r.kind),
+                h("span", { class: "name" }, r.title),
+                h("span", { class: "faint xs" }, timeEl(r.occurred_at)),
+                h("div", { class: "actions" }, h("button", { class: "btn btn-sm", onclick: async () => { try { await api("POST", "/library", { name: r.title, from_log_id: r.log_id }); reload(); } catch (err) { fail(err); } } }, "Save")),
+              ),
+            ),
+          )
+        : null,
+      h(
+        "section",
+        { class: "panel" },
+        h("h2", {}, "New food"),
+        h(
+          "form",
+          {
+            style: "margin-top: var(--space-3)",
+            onsubmit: async (e) => {
+              e.preventDefault();
+              const n = (el) => (el.value === "" ? undefined : Number(el.value));
+              try {
+                await api("POST", "/library", { kind: "food", name: f.name.value.trim(), data: { quantity: n(f.quantity), unit: f.unit.value.trim() || undefined, calories: n(f.calories), protein_g: n(f.protein_g), carbs_g: n(f.carbs_g), fat_g: n(f.fat_g) } });
+                reload();
+              } catch (err) {
+                fail(err);
+              }
+            },
+          },
+          h("div", { class: "log-form" }, h("label", { class: "field" }, "Name", f.name), h("label", { class: "field" }, "Serving size", f.quantity), h("label", { class: "field" }, "Unit", f.unit), h("label", { class: "field" }, "Calories", f.calories), h("label", { class: "field" }, "Protein g", f.protein_g), h("label", { class: "field" }, "Carbs g", f.carbs_g), h("label", { class: "field" }, "Fat g", f.fat_g)),
+          h("button", { class: "btn btn-primary", type: "submit" }, "Save food"),
+        ),
+        h("p", { class: "faint xs", style: "margin-top: var(--space-3)" }, "Meals and workout templates: log them once, then use Save on the entry (Day page)."),
+      ),
+    ),
+  );
+}
+
+// ------------------------------------------------------------------ progress page (#67)
+
+/** Two-series line chart (raw points + 7-day average), legend, hover tooltip, table view. */
+function trendChart({ title, series, unit }) {
+  const W = 600;
+  const H = 160;
+  const pad = { l: 36, r: 8, t: 8, b: 18 };
+  const vals = series.flatMap((p) => [p.value, p.avg_7d]);
+  let lo = Math.min(...vals);
+  let hi = Math.max(...vals);
+  if (hi - lo < 1) (lo -= 0.5), (hi += 0.5);
+  const span = hi - lo;
+  lo -= span * 0.1;
+  hi += span * 0.1;
+  const t0 = Date.parse(series[0].date);
+  const t1 = Math.max(Date.parse(series[series.length - 1].date), t0 + 86400000);
+  const x = (d) => pad.l + ((Date.parse(d) - t0) / (t1 - t0)) * (W - pad.l - pad.r);
+  const y = (v) => pad.t + (1 - (v - lo) / (hi - lo)) * (H - pad.t - pad.b);
+  const ns = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs) => {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    return n;
+  };
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, class: "trend-svg", role: "img", "aria-label": `${title} trend` });
+  for (const v of [lo + (hi - lo) * 0.25, lo + (hi - lo) * 0.75]) {
+    svg.append(el("line", { x1: pad.l, x2: W - pad.r, y1: y(v), y2: y(v), class: "trend-grid" }));
+    const t = el("text", { x: pad.l - 4, y: y(v) + 3, class: "trend-axis", "text-anchor": "end" });
+    t.textContent = fmtNum(v, 1);
+    svg.append(t);
+  }
+  svg.append(el("polyline", { points: series.map((p) => `${x(p.date)},${y(p.avg_7d)}`).join(" "), class: "trend-avg" }));
+  for (const p of series) svg.append(el("circle", { cx: x(p.date), cy: y(p.value), r: 3, class: "trend-pt" }));
+  const tip = h("div", { class: "chart-tip", hidden: true, role: "status" });
+  const plot = h("div", { class: "chart-plot", style: "height:auto" }, svg, tip);
+  plot.addEventListener("mousemove", (ev) => {
+    const r = svg.getBoundingClientRect();
+    const px = ((ev.clientX - r.left) / r.width) * W;
+    const near = series.reduce((a, p) => (Math.abs(x(p.date) - px) < Math.abs(x(a.date) - px) ? p : a), series[0]);
+    tip.textContent = `${near.date}: ${fmtNum(near.value, 1)} ${unit} (7-day avg ${fmtNum(near.avg_7d, 1)})`;
+    tip.hidden = false;
+    tip.style.left = `${Math.min(Math.max((x(near.date) / W) * 100, 15), 85)}%`;
+  });
+  plot.addEventListener("mouseleave", () => (tip.hidden = true));
+  return h(
+    "figure",
+    { class: "chart" },
+    h("figcaption", {}, h("span", { class: "chart-title" }, title), h("span", { class: "trend-legend xs" }, h("span", { class: "lg-pt" }), "daily", h("span", { class: "lg-avg" }), "7-day average")),
+    plot,
+    h("div", { class: "chart-axis xs faint" }, h("span", {}, series[0].date.slice(5)), h("span", {}, series[series.length - 1].date.slice(5))),
+    h("details", { class: "chart-table small" }, h("summary", {}, "Table"), h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Date"), h("th", {}, unit), h("th", {}, "7-day avg"))), h("tbody", {}, series.map((p) => h("tr", {}, h("td", {}, p.date), h("td", {}, fmtNum(p.value, 1)), h("td", {}, fmtNum(p.avg_7d, 1))))))),
+  );
+}
+
+async function showProgress() {
+  document.title = "Progress · Relay";
+  const params = new URLSearchParams(location.search);
+  const days = Number(params.get("days") || 90);
+  const to = todayLocal();
+  let prog, report, settings;
+  try {
+    [prog, report, settings] = await Promise.all([api("GET", `/progress${qs({ date_from: shiftDate(to, -(days - 1)), date_to: to })}`), api("GET", "/reports/weekly"), api("GET", "/logs/settings")]);
+  } catch (err) {
+    return fail(err);
+  }
+  const t = settings.targets || {};
+  const weeks = prog.weekly.map((w) => ({ ...w, date: w.week }));
+  const weekLabel = (w) => `Week of ${new Date(w.date + "T12:00:00Z").toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+  const metricCharts = prog.metrics.filter((m) => m.points >= 2).map((m) => trendChart({ title: m.name[0].toUpperCase() + m.name.slice(1), series: m.series, unit: m.unit || "" }));
+  shell(
+    "log",
+    h(
+      "div",
+      { class: "page" },
+      h(
+        "div",
+        { class: "page-head" },
+        h("div", {}, h("h1", {}, "Progress"), h("p", { class: "muted" }, "Trends, weekly totals, personal records and habit completion.")),
+        h("select", { class: "select", style: "width:auto", "aria-label": "Range", onchange: (e) => navigate(`/log/progress?days=${e.target.value}`, { replace: true }) }, [30, 90, 180, 365].map((n) => h("option", { value: n, selected: n === days }, `Last ${n} days`))),
+      ),
+      h(
+        "section",
+        { class: "panel" },
+        h("h2", {}, `This week (${report.week.start.slice(5)} – ${report.week.end.slice(5)})`),
+        report.highlights.length ? h("ul", { class: "small", style: "margin: var(--space-2) 0 0; padding-left: 1.2em; display:grid; gap: var(--space-1)" }, report.highlights.map((x) => h("li", {}, x))) : h("p", { class: "faint small" }, "Nothing logged this week yet."),
+      ),
+      metricCharts.length ? h("div", { class: "charts" }, metricCharts) : null,
+      weeks.length
+        ? h(
+            "div",
+            { class: "charts" },
+            barChart({ title: "Calories / day (weekly average)", days: weeks, value: (w) => w.avg_calories || 0, unit: "kcal", target: t.calories, caption: `${weeks.length} weeks`, labelOf: weekLabel }),
+            barChart({ title: "Protein / day (weekly average)", days: weeks, value: (w) => w.avg_protein_g || 0, unit: "g", target: t.protein_g, caption: `${weeks.length} weeks`, labelOf: weekLabel }),
+            barChart({ title: "Workouts per week", days: weeks, value: (w) => w.workouts, unit: "workouts", target: t.workouts_per_week, caption: `${weeks.length} weeks`, labelOf: weekLabel }),
+          )
+        : null,
+      h(
+        "section",
+        { class: "panel" },
+        h("h2", {}, "Personal records"),
+        prog.personal_records.length
+          ? h(
+              "div",
+              { class: "table-wrap" },
+              h(
+                "table",
+                { class: "data-table small" },
+                h("thead", {}, h("tr", {}, h("th", {}, "Exercise"), h("th", {}, "Heaviest set"), h("th", {}, "Best est. 1RM"), h("th", {}, "Sessions"), h("th", {}, "Last done"))),
+                h(
+                  "tbody",
+                  {},
+                  prog.personal_records.map((r) =>
+                    h(
+                      "tr",
+                      {},
+                      h("td", {}, r.exercise, r.new_in_range ? h("span", { class: "status status-approved", style: "margin-left: var(--space-2)" }, "new") : null),
+                      h("td", {}, `${fmtNum(r.heaviest.weight_kg, 1)} kg × ${r.heaviest.reps}`, h("span", { class: "faint xs" }, ` ${r.heaviest.date}`)),
+                      h("td", {}, r.best_e1rm ? `${fmtNum(r.best_e1rm.value, 1)} kg` : "–"),
+                      h("td", {}, r.sessions),
+                      h("td", {}, r.last_done),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : h("p", { class: "faint small" }, "Log workouts with sets and weights to see records."),
+      ),
+      prog.habits.length
+        ? h(
+            "section",
+            { class: "panel" },
+            h("h2", {}, "Habit completion"),
+            prog.habits.map((x) =>
+              h(
+                "div",
+                { class: "token-row" },
+                h("span", { class: "name" }, x.name),
+                h("div", { class: "meter", style: "flex:1; min-width: 80px", role: "meter", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": x.rate ?? 0, "aria-label": `${x.name} completion` }, h("span", { style: `width:${x.rate ?? 0}%` })),
+                h("span", { class: "small" }, x.rate == null ? "–" : `${x.rate}%`, h("span", { class: "faint xs" }, ` ${x.completed}/${x.scheduled} ${x.unit}`)),
+              ),
+            ),
+          )
+        : null,
     ),
   );
 }

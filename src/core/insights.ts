@@ -213,24 +213,34 @@ export async function getProgress(ctx: Ctx, input: { date_from?: string; date_to
       habitDone.get(k)!.add(r.local_date);
     }
   }
+  // Never count days that haven't happened yet (a report for the current week).
+  const today = localDate(nowIso(), tz);
+  const until = to < today ? to : today;
   const habits = (habitsRes.results as any[]).map((h) => {
     const done = new Set([...(habitDone.get(h.id) ?? []), ...(habitDone.get(`name:${h.name.toLowerCase()}`) ?? [])]);
     const weekdays = parseJson<number[]>(h.weekdays, []);
-    const start = h.created_at.slice(0, 10) > from ? h.created_at.slice(0, 10) : from;
+    // Start at whichever is earlier: the habit's creation or its first check-in (imported history counts).
+    const firstCheck = [...done].sort()[0];
+    const born = [h.created_at.slice(0, 10), firstCheck].filter(Boolean).sort()[0];
+    const start = born > from ? born : from;
     if (h.schedule === "weekly") {
       let met = 0;
       let total = 0;
-      for (let w = weekStart(start); w <= to; w = addDays(w, 7)) {
+      for (let w = weekStart(start); w <= until; w = addDays(w, 7)) {
+        const n = Array.from({ length: 7 }, (_, i) => addDays(w, i)).filter((d) => d >= start && d <= until && done.has(d)).length;
+        const finished = addDays(w, 6) <= until;
+        // The current, unfinished week only counts once it has already met its target.
+        if (!finished && n < (h.times_per_week ?? 1)) continue;
         total++;
-        const n = Array.from({ length: 7 }, (_, i) => addDays(w, i)).filter((d) => d >= start && d <= to && done.has(d)).length;
         if (n >= (h.times_per_week ?? 1)) met++;
       }
       return { id: h.id, name: h.name, schedule: h.schedule, completed: met, scheduled: total, rate: total ? Math.round((met / total) * 100) : null, unit: "weeks" };
     }
     let scheduled = 0;
     let completed = 0;
-    for (let d = start; d <= to; d = addDays(d, 1)) {
+    for (let d = start; d <= until; d = addDays(d, 1)) {
       if (h.schedule === "weekdays" && !weekdays.includes(dow(d))) continue;
+      if (d === today && !done.has(d)) continue; // today is still open
       scheduled++;
       if (done.has(d)) completed++;
     }

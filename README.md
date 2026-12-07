@@ -6,6 +6,7 @@ A personal card-and-column tracker for everything you do, built so that you, you
 - **Complete history.** Every change records who made it, from where, when, why, and full before/after snapshots. Nothing is hard-deleted.
 - **Agent sign-off.** Changes made with an *agent* token go live right away and also land in a sign-off queue. You can approve them, or reject them, which reverts them. They're grouped by agent and session, so you can review an agent's whole run at once.
 - **API parity.** The built-in web UI uses only the public REST API, and every REST operation is also an MCP tool with the same name and input. Both come from one operation registry, so they can't drift apart.
+- **Life log.** Food, water, workouts, habits with streaks, body metrics, a daily journal and any custom kind, with saved foods/meals/workouts and progress views. Agents start with `get_today`, and duplicate protection stops two agents from logging the same lunch twice.
 - **Runs on Cloudflare Workers + D1.** One click to deploy, no servers, and it fits in the free tier for personal use.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/alechash/relay)
@@ -130,6 +131,9 @@ Manage webhooks in Settings → Webhooks, or with the `*_webhook` operations. Ea
 | Sign-off | `GET /reviews` · `POST /reviews/approve` · `POST /reviews/reject` |
 | Tokens | `GET/POST /tokens` · `PATCH/DELETE /tokens/{id}` |
 | Life log | `POST /logs/food` log_nutrition · `POST /logs/water` log_water · `POST /logs/workout` log_workout · `POST /logs` log_entry (any kind) · `GET /logs` list_logs · `GET/PATCH/DELETE /logs/{id}` · `GET /logs/summary` get_fitness_summary · `GET /logs/exercises/history` get_exercise_history · `GET/PATCH /logs/settings` (time zone, targets, agent auto-approve) |
+| Today & progress | `GET /today` get_today (start here; MCP resource `relay://today`) · `GET /days/{date}` get_day (resource `relay://day/{date}`) · `POST /journal` write_journal · `GET /progress` get_progress · `GET /reports/weekly` get_weekly_report (resource `relay://week`) |
+| Habits & library | `GET/POST /habits` · `PATCH /habits/{habit}` · `POST /habits/check` check_habit · `GET/POST /library` · `PATCH /library/{id}` · `POST /logs/saved` log_saved |
+| Import | `POST /logs/batch` batch_log (≤ 200, one transaction, `source` + `external_id` upserts) · `POST /logs/import` import_logs (CSV, `dry_run`) |
 | Webhooks | `GET/POST /webhooks` · `PATCH /webhooks/{id}` (disable, rotate secret) · `GET /webhooks/deliveries` · `POST /webhooks/deliveries/{id}/retry` |
 
 Conventions:
