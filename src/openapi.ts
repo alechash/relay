@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { operations } from "./ops";
 import { jsonSchema, pathParams } from "./ops/run";
+import { serverVersion } from "./version";
 
 export function buildOpenApi(origin: string) {
   const paths: Record<string, any> = {};
@@ -11,6 +12,23 @@ export function buildOpenApi(origin: string) {
     "404": { description: "Not found", content: { "application/json": { schema: errorRef } } },
     "409": { description: "Version conflict / state conflict", content: { "application/json": { schema: errorRef } } },
     "422": { description: "Validation error", content: { "application/json": { schema: errorRef } } },
+  };
+
+  const shared: Record<string, unknown> = {};
+  /** Output schema with named entities hoisted into components.schemas. */
+  const responseSchema = (schema: z.ZodType) => {
+    const js = jsonSchema(schema, "output");
+    const defs = (js.$defs ?? {}) as Record<string, unknown>;
+    delete js.$defs;
+    const fix = (n: unknown): unknown => {
+      if (Array.isArray(n)) return n.map(fix);
+      if (!n || typeof n !== "object") return n;
+      const o = Object.fromEntries(Object.entries(n).map(([k, v]) => [k, fix(v)]));
+      if (typeof o.$ref === "string") o.$ref = o.$ref.replace("#/$defs/", "#/components/schemas/");
+      return o;
+    };
+    for (const [k, v] of Object.entries(defs)) shared[k] ??= fix(v);
+    return fix(js);
   };
 
   for (const op of operations) {
@@ -43,7 +61,7 @@ export function buildOpenApi(origin: string) {
       parameters,
       ...(requestBody ? { requestBody } : {}),
       responses: {
-        [String(op.status ?? 200)]: { description: "OK", content: { "application/json": { schema: { type: "object" } } } },
+        [String(op.status ?? 200)]: { description: "OK", content: { "application/json": { schema: op.output ? responseSchema(op.output) : { type: "object" } } } },
         ...errors,
       },
     };
@@ -67,10 +85,11 @@ export function buildOpenApi(origin: string) {
     openapi: "3.1.0",
     info: {
       title: "Relay API",
-      version: "1.0.0",
+      version: serverVersion(),
       description:
         "Personal card/column tracker. Every operation here is also exposed as an MCP tool at `/mcp` with the same name and input.\n\n" +
-        "Headers: `Authorization: Bearer <token>` (required), `X-Relay-Session` (optional: groups related changes for review), `X-Relay-Client` (optional: client name shown in history).",
+        "Headers: `Authorization: Bearer <token>` (required), `X-Relay-Session` (optional: groups related changes for review), `X-Relay-Client` (optional: client name shown in history), `Idempotency-Key` (optional on writes: a repeat returns the first response).\n\n" +
+        "Compatibility: within /api/v1 changes are additive only (new operations, optional inputs, response fields). Clients must ignore unknown fields and tolerate unknown values in enum-like strings.",
     },
     servers: [{ url: `${origin}/api/v1` }],
     security: [{ bearerAuth: [] }, { cookieAuth: [] }],
@@ -80,6 +99,7 @@ export function buildOpenApi(origin: string) {
         cookieAuth: { type: "apiKey", in: "cookie", name: "relay_session", description: "Set by POST /auth/login (web UI). Writes also need an X-Relay-Client header." },
       },
       schemas: {
+        ...shared,
         Error: {
           type: "object",
           properties: {

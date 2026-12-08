@@ -3,6 +3,7 @@ import { isHuman, type Ctx } from "../context";
 import { withIdempotency } from "../core/idempotency";
 import { ApiError } from "../lib/errors";
 import type { Operation } from "./registry";
+import { outputProblems } from "./outputs";
 
 export function canAccess(ctx: Ctx, op: Operation): boolean {
   if (op.access === "read") return true;
@@ -41,7 +42,9 @@ export async function runOperation(ctx: Ctx, op: Operation, raw: unknown): Promi
   const data = parsed.data as Record<string, unknown>;
   const key = op.method !== "GET" && typeof data.idempotency_key === "string" ? data.idempotency_key : undefined;
   // Scoped per operation so one key can't replay a different call's response.
-  return withIdempotency(ctx, key ? `${op.name}:${key}` : undefined, () => op.handler(ctx, parsed.data));
+  const result = await withIdempotency(ctx, key ? `${op.name}:${key}` : undefined, () => op.handler(ctx, parsed.data));
+  if (ctx.env.VALIDATE_OUTPUT === "1") checkOutput(op, result);
+  return result;
 }
 
 // ---------- schema helpers shared by REST query coercion and OpenAPI ----------
@@ -67,5 +70,23 @@ export function pathParams(path: string): string[] {
 export function jsonSchema(schema: z.ZodType, io: "input" | "output" = "input"): Record<string, unknown> {
   const out = z.toJSONSchema(schema, { io, unrepresentable: "any" }) as Record<string, unknown>;
   delete out.$schema;
+  // Responses gain fields over time; generated clients must not reject unknown keys.
+  if (io === "output") openObjects(out);
   return out;
+}
+
+function openObjects(node: unknown): void {
+  if (Array.isArray(node)) return node.forEach(openObjects);
+  if (!node || typeof node !== "object") return;
+  const o = node as Record<string, unknown>;
+  if (o.additionalProperties === false) delete o.additionalProperties;
+  for (const v of Object.values(o)) openObjects(v);
+}
+
+/** Test/dev only (VALIDATE_OUTPUT=1): fail loudly when a response drifts from its declared schema. */
+function checkOutput(op: Operation, result: unknown) {
+  if (!op.output) throw new ApiError("internal_error", `${op.name} has no output schema`);
+  const { replayed: _r, ...rest } = (result && typeof result === "object" && !Array.isArray(result) ? result : { value: result }) as Record<string, unknown>;
+  const problems = outputProblems(op.output, result && typeof result === "object" && !Array.isArray(result) ? rest : result);
+  if (problems.length) throw new ApiError("internal_error", `${op.name} response does not match its output schema: ${problems.slice(0, 8).join("; ")}`);
 }

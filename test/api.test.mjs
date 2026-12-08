@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -19,7 +19,7 @@ before(async () => {
   persistDir = mkdtempSync(join(tmpdir(), "relay-test-"));
   proc = spawn(
     "npx",
-    ["wrangler", "dev", "--port", String(PORT), "--ip", "127.0.0.1", "--persist-to", persistDir, "--var", `ADMIN_TOKEN:${ADMIN}`, "--show-interactive-dev-session=false"],
+    ["wrangler", "dev", "--port", String(PORT), "--ip", "127.0.0.1", "--persist-to", persistDir, "--var", `ADMIN_TOKEN:${ADMIN}`, "--var", "VALIDATE_OUTPUT:1", "--show-interactive-dev-session=false"],
     { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CI: "1" }, detached: true },
   );
   let log = "";
@@ -60,6 +60,7 @@ async function call(method, path, { token = ADMIN, body, headers = {} } = {}) {
   } catch {
     data = text;
   }
+  if (process.env.RELAY_CAPTURE) appendFileSync(process.env.RELAY_CAPTURE, JSON.stringify({ method, path, status: res.status, data }) + "\n");
   return { status: res.status, data, headers: res.headers };
 }
 const ok = async (...args) => {
@@ -1376,6 +1377,24 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     assert.equal(bad.status, 409);
     const good = await ok("PATCH", `/cards/${a.id}`, { body: { title: "Idem A2", idempotency_key: "ios-3" } });
     assert.equal(good.title, "Idem A2");
+
+    const comments = await ok("GET", `/cards/${a.id}/comments`);
+    assert.equal(comments.comments[0].id, c.id);
+    const gone = await ok("DELETE", `/comments/${c.id}`);
+    assert.equal(gone.deleted, true);
+
+    // Every operation publishes a typed response; entities are shared components.
+    const spec = (await call("GET", "/openapi.json", { token: null })).data;
+    assert.equal(spec.info.version, me.server_version);
+    for (const [path, methods] of Object.entries(spec.paths)) {
+      for (const [m, o] of Object.entries(methods)) {
+        if (path.startsWith("/auth/")) continue;
+        const schema = Object.values(o.responses).find((r) => r.content)?.content["application/json"].schema;
+        assert.ok(schema && (schema.properties || schema.$ref || schema.anyOf), `${m.toUpperCase()} ${path} has an untyped response`);
+      }
+    }
+    for (const name of ["Card", "Board", "Column", "LogEntry", "Habit", "HabitStatus", "LibraryItem", "Event", "SyncResponse"]) assert.ok(spec.components.schemas[name], `components.schemas.${name}`);
+    assert.ok(!JSON.stringify(spec.components.schemas).includes('"additionalProperties":false'), "responses must stay open for new fields");
   });
 
   test("iOS: /sync full snapshot pages, then deltas with tombstones and order", async () => {

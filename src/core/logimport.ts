@@ -126,7 +126,15 @@ export async function importLogs(ctx: Ctx, input: { csv: string; kind?: string; 
   const { entries, errors } = await rowsToEntries(rows, input);
   if (entries.length > MAX_LOG_BATCH) throw badRequest(`At most ${MAX_LOG_BATCH} rows per call (this file has ${entries.length}); split it up`);
   if (errors.length && input.atomic !== false) {
-    return { applied: false, dry_run: !!input.dry_run, row_errors: errors, counts: { created: 0, updated: 0, unchanged: 0, kept_deleted: 0, failed: errors.length }, results: [] };
+    return {
+      applied: false,
+      dry_run: !!input.dry_run,
+      atomic: true,
+      row_errors: errors,
+      counts: { created: 0, updated: 0, unchanged: 0, kept_deleted: 0, deleted: 0, not_found: 0, already_deleted: 0, failed: errors.length },
+      results: [],
+      delete_results: [],
+    };
   }
   const res = await batchLog(ctx, { entries, atomic: input.atomic, dry_run: input.dry_run, allow_duplicate: input.allow_duplicate });
   return { ...res, row_errors: errors };

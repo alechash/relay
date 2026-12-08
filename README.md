@@ -120,7 +120,7 @@ Manage webhooks in Settings → Webhooks, or with the `*_webhook` operations. Ea
 
 | Area | Operations (REST path ⇄ MCP tool) |
 | --- | --- |
-| Meta | `GET /me` get_me · `GET /export` export_data |
+| Meta | `GET /me` get_me (versions, who you are) · `GET /sync` sync (incremental sync for offline clients) · `GET /export` export_data |
 | Boards | `GET/POST /boards` · `GET/PATCH /boards/{id}` |
 | Columns | `POST /boards/{id}/columns` · `PATCH /columns/{id}` |
 | Search | `GET /search` search_cards (compact; text terms, labels with `label_mode` any/all, inclusive `due_after`/`due_before`, `status` = column name or list, `sort_by` + `sort_direction` with stable ties). `list_cards` takes the same filters |
@@ -133,7 +133,7 @@ Manage webhooks in Settings → Webhooks, or with the `*_webhook` operations. Ea
 | Life log | `POST /logs/food` log_nutrition · `POST /logs/water` log_water · `POST /logs/workout` log_workout · `POST /logs` log_entry (any kind) · `GET /logs` list_logs · `GET/PATCH/DELETE /logs/{id}` · `GET /logs/summary` get_fitness_summary · `GET /logs/exercises/history` get_exercise_history · `GET/PATCH /logs/settings` (time zone, targets, agent auto-approve) |
 | Today & progress | `GET /today` get_today (start here; MCP resource `relay://today`) · `GET /days/{date}` get_day (resource `relay://day/{date}`) · `POST /journal` write_journal · `GET /progress` get_progress · `GET /reports/weekly` get_weekly_report (resource `relay://week`) |
 | Habits & library | `GET/POST /habits` · `PATCH /habits/{habit}` · `POST /habits/check` check_habit · `GET/POST /library` · `PATCH /library/{id}` · `POST /logs/saved` log_saved |
-| Import | `POST /logs/batch` batch_log (≤ 200, one transaction, `source` + `external_id` upserts) · `POST /logs/import` import_logs (CSV, `dry_run`) |
+| Import | `POST /logs/batch` batch_log (≤ 200, one transaction, `source` + `external_id` upserts, `deletes` by `source` + `external_id`) · `POST /logs/import` import_logs (CSV, `dry_run`) |
 | Webhooks | `GET/POST /webhooks` · `PATCH /webhooks/{id}` (disable, rotate secret) · `GET /webhooks/deliveries` · `POST /webhooks/deliveries/{id}/retry` |
 
 Conventions:
@@ -144,6 +144,73 @@ Conventions:
 - Pass `expected_version` to get a 409 instead of overwriting someone else's change.
 - Every write accepts a `reason`, which is shown during sign-off.
 - To follow new activity, poll `GET /events?after_seq=N`.
+- Every write accepts `idempotency_key` (or the `Idempotency-Key` header): a repeat returns the first response with `replayed: true`.
+- Every response has a declared schema in the OpenAPI document; the tests check real responses against it.
+
+### Building a client (native apps)
+
+What a full client such as an iOS app needs to know. Every point below is enforced by the test suite.
+
+**Sign in.** Use OAuth 2.1 with PKCE, the same flow MCP clients use:
+
+1. Register once with `POST /oauth/register`, passing `{"client_name": "Relay for iOS", "redirect_uris": ["relayapp://oauth"]}`. Custom app schemes are allowed.
+2. Open `/oauth/authorize?response_type=code&client_id=…&redirect_uri=relayapp://oauth&code_challenge=…&code_challenge_method=S256&state=…&scope=human` in `ASWebAuthenticationSession`. `scope=human` preselects "Human / app" on the consent page, so your own app's changes skip sign-off. You still confirm there.
+3. Exchange the code at `POST /oauth/token`. Keep `access_token` and `refresh_token` in the Keychain. Access tokens don't expire. Refreshing rotates the refresh token, and a revoked token returns 401, at which point you sign in again.
+
+Pasting a token works too: create a **human** token under Settings → Tokens.
+
+**Headers.**
+
+- `Authorization: Bearer <token>`.
+- `X-Relay-Client: Relay iOS/1.0`, which shows in history.
+- `Idempotency-Key: <uuid>` on writes. Generate one UUID per logical change and reuse it on retries, including retries from an offline queue. A failed attempt isn't stored, so retrying it really retries.
+
+**Versions.**
+
+- `GET /healthz` (no auth) and `GET /me` return `api_version`, `server_version` and `schema_version`.
+- Within `/api/v1`, changes are only additive: new operations, new optional inputs, new response fields.
+- Clients must ignore unknown fields and treat unknown enum-like strings (`kind`, `action`, `status`) as "other".
+- Anything breaking would ship as `/api/v2`.
+
+**Sync.** `GET /sync` keeps a local cache in step:
+
+1. Call it with no cursor and keep passing back `cursor` while `has_more` is true. That pages through a full snapshot (`full: true`). After it finishes, drop anything cached locally that the snapshot didn't mention.
+2. Store the cursor. Later, call `GET /sync?cursor=…` to get only what changed: boards, columns, cards, comments, log entries, library items and habits, each in its current state.
+3. Nothing is hard-deleted. Removals arrive as the entity with `archived: true` (boards, columns, cards, library, habits) or `deleted: true` (comments, log entries). `removed` lists ids whose rows are gone entirely.
+4. Ordering comes from `order`, not `position`: `order.cards[column_id]` and `order.columns[board_id]` give the full live order of every container touched in the page, plus `order.boards` and `order.habits` when those change. Positions can be renumbered without an event.
+5. `settings` (log targets, time zone, labels with colours) comes with every page.
+
+Aggregates such as `GET /today`, `GET /days/{date}`, `GET /progress` and `GET /reports/weekly` are computed server-side. Fetch them live rather than deriving them from the cache.
+
+**Writes and conflicts.** Pass `expected_version` on edits. A 409 means someone else changed the entity: re-fetch it (or sync), then reapply or ask the user. Errors always look like `{"error": {"code", "message", "details?"}}`:
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| 400 | `bad_request` | Bad request |
+| 401 | `unauthorized` | Not signed in |
+| 403 | `forbidden` | Not allowed |
+| 404 | `not_found` | Not found |
+| 409 | `conflict` | Version or duplicate conflict. Life-log duplicates include `details.duplicate_of`. |
+| 422 | `validation_error` | `details.issues` gives each problem by field |
+| 503 | `not_configured` | The server isn't configured yet |
+
+**Dates and times.**
+
+- Timestamps are ISO 8601 in UTC.
+- Calendar fields (`date`, `due_on`) are `YYYY-MM-DD`.
+- A life-log entry's `date` is its local day in the Relay time zone (`GET /logs/settings` → `effective_timezone`). Send `occurred_at`, or `date` for a whole-day entry; the server derives the other.
+- Weeks start on Monday.
+
+**Health data.** Push HealthKit samples with `POST /logs/batch` and `source: "apple_health"`:
+
+- Set `external_id` to the sample's UUID. Re-sending an unchanged sample is a no-op, and editing a sample updates the entry.
+- Send deleted samples as `deletes: [{"external_id": "<uuid>"}]`.
+- Entries the user deleted in Relay stay deleted (`kept_deleted`).
+
+**Pagination.**
+
+- List endpoints return `total`, `has_more` and `next_offset`. Pass `offset` to get the next page.
+- `GET /events` pages with `next_before_seq` and `next_after_seq`.
 
 ## How it fits together
 

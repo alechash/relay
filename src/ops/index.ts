@@ -44,6 +44,7 @@ import { createToken, listTokens, revokeToken, updateToken } from "../core/token
 import { SCHEMA_VERSION } from "../db";
 import { versionInfo } from "../version";
 import { sync } from "../core/sync";
+import { OUTPUTS } from "./outputs";
 import { cardRef, expectedVersion, idempotencyKey, op, reason, type Operation } from "./registry";
 
 const priority = z.enum(PRIORITIES).describe("none | low | medium | high | urgent");
@@ -1412,6 +1413,9 @@ for (const o of operations) {
   if (o.method !== "GET" && !o.input.shape.idempotency_key) {
     o.input = o.input.extend({ idempotency_key: idempotencyKey });
   }
+  const out = OUTPUTS[o.name];
+  // Writes replayed from an idempotency key carry replayed: true.
+  o.output = out instanceof z.ZodObject && o.method !== "GET" ? out.extend({ replayed: z.boolean().optional().describe("true when this response was replayed for a repeated idempotency_key") }) : out;
 }
 
 export const operationsByName = new Map(operations.map((o) => [o.name, o]));

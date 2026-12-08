@@ -163,6 +163,9 @@ async function consentPage(req: Request, env: Env, p: AuthzParams, client: any, 
       return p.redirect_uri;
     }
   })();
+  // A client used directly by you (e.g. the iOS app) can ask for the human kind with scope "human";
+  // it is only a preselection: you still choose on this page.
+  const wantsHuman = /(^|\s)human(\s|$)/.test(p.scope ?? "");
   return page(
     "Connect an app",
     `<form method="post" action="/oauth/authorize" style="display:grid; gap: var(--space-4)">
@@ -172,8 +175,8 @@ async function consentPage(req: Request, env: Env, p: AuthzParams, client: any, 
       <label class="field">Name in Relay<input class="input" name="name" maxlength="80" value="${esc(client.name)}"></label>
       <label class="field">Kind
         <select class="select" name="kind">
-          <option value="agent" selected>Agent: its changes need your sign-off</option>
-          <option value="human">Human / app: no sign-off, can review</option>
+          <option value="agent"${wantsHuman ? "" : " selected"}>Agent: its changes need your sign-off</option>
+          <option value="human"${wantsHuman ? " selected" : ""}>Human / app: no sign-off, can review</option>
         </select></label>
       <label class="field">Access
         <select class="select" name="access">
