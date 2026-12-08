@@ -1378,6 +1378,17 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     const good = await ok("PATCH", `/cards/${a.id}`, { body: { title: "Idem A2", idempotency_key: "ios-3" } });
     assert.equal(good.title, "Idem A2");
 
+    // Unchecking a habit removes the check-in instead of recording a skip.
+    const hab = await ok("POST", "/habits", { body: { name: "iOS undo habit" } });
+    const on = await ok("POST", "/habits/check", { body: { habit: hab.id } });
+    assert.equal(on.habit.today.done, true);
+    const off = await ok("POST", "/habits/check", { body: { habit: hab.id, undo: true } });
+    assert.equal(off.entry, null);
+    assert.equal(off.habit.today.done, false);
+    assert.equal((await ok("GET", `/logs/${on.entry.id}`)).deleted, true);
+    const back = await ok("POST", "/habits/check", { body: { habit: hab.id } });
+    assert.equal(back.habit.today.done, true);
+
     // DELETE accepts a JSON body as well as query parameters.
     await ok("POST", `/cards/${a.id}/labels`, { body: { labels: ["ios", "keep"] } });
     const unlabelled = await ok("DELETE", `/cards/${a.id}/labels`, { body: { labels: ["ios"] } });

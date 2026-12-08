@@ -552,7 +552,7 @@ export const OUTPUTS: Record<string, z.ZodType> = {
   list_habits: z.object({ date, timezone: str, habits: z.array(HabitStatus) }),
   create_habit: Habit,
   update_habit: Habit,
-  check_habit: z.object({ entry: LogWrite, habit: HabitStatus }),
+  check_habit: z.object({ entry: LogWrite.nullable().describe("null after undo"), habit: HabitStatus }),
 
   list_logs: z.object({ entries: z.array(LogEntry), ...page }),
   get_log: LogEntry,

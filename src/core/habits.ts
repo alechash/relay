@@ -111,12 +111,18 @@ export async function updateHabit(ctx: Ctx, input: { habit: string; name?: strin
 }
 
 /** Record (or update) today's — or `date`'s — check-in. `add` accumulates value (glasses, minutes). */
-export async function checkHabit(ctx: Ctx, input: { habit: string; date?: string; done?: boolean; value?: number; add?: boolean; notes?: string; reason?: string; allow_duplicate?: boolean }) {
+export async function checkHabit(ctx: Ctx, input: { habit: string; date?: string; done?: boolean; value?: number; add?: boolean; undo?: boolean; notes?: string; reason?: string; allow_duplicate?: boolean }) {
   const h = habitOut(await findHabit(ctx, input.habit));
   if (h.archived) throw badRequest("That habit is archived");
   const tz = await logTz(ctx);
   const date = input.date ?? localDate(nowIso(), tz);
   const external_id = `${h.id}:${date}`;
+  if (input.undo) {
+    const live = await ctx.db.prepare(`SELECT id FROM logs WHERE source = 'habit' AND external_id = ? AND deleted_at IS NULL`).bind(external_id).first<{ id: string }>();
+    if (live) await deleteLog(ctx, { log_id: live.id, reason: input.reason ?? `Unchecked "${h.name}"` });
+    const [status] = (await habitStatuses(ctx, { date, habit_ids: [h.id] })).habits;
+    return { entry: null, habit: status };
+  }
   let value = input.value;
   if (input.add && value !== undefined) {
     const prior = await ctx.db.prepare(`SELECT data FROM logs WHERE source = 'habit' AND external_id = ? AND deleted_at IS NULL`).bind(external_id).first<{ data: string }>();

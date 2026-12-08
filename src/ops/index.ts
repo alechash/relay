@@ -1201,7 +1201,7 @@ export const operations: Operation[] = [
     tag: "Life log",
     summary: "Check in a habit for today (or a date)",
     description:
-      "One check-in per habit per day: checking again updates it, so agents never double-count. done defaults to true (or to value ≥ target when the habit has a target). add: true adds value to today's (e.g. +1 glass). done: false records a skip.",
+      "One check-in per habit per day: checking again updates it, so agents never double-count. done defaults to true (or to value ≥ target when the habit has a target). add: true adds value to today's (e.g. +1 glass). done: false records a skip. undo: true removes that day's check-in entirely (entry is then null; revertible like delete_log).",
     access: "write",
     input: z.object({
       habit: z.string().min(1).describe("Habit id or exact name"),
@@ -1209,6 +1209,7 @@ export const operations: Operation[] = [
       done: z.boolean().optional(),
       value: z.number().optional(),
       add: z.boolean().optional(),
+      undo: z.boolean().optional().describe("Remove the check-in for that day (back to not done, rather than a recorded skip)"),
       notes: z.string().max(5000).optional(),
       reason,
     }),
