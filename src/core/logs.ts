@@ -474,19 +474,35 @@ export const MAX_LOG_BATCH = 200;
  * atomic (default) writes nothing if any entry fails, otherwise valid entries are written.
  * Either way all writes go in a single D1 batch, so they commit together.
  */
-export async function batchLog(ctx: Ctx, input: { entries: LogInput[]; atomic?: boolean; allow_duplicate?: boolean; dry_run?: boolean; source?: string }) {
-  if (input.entries.length > MAX_LOG_BATCH) throw badRequest(`At most ${MAX_LOG_BATCH} entries per call`);
+export interface LogDelete {
+  source?: string;
+  external_id: string;
+}
+
+/**
+ * Bulk upserts plus deletions by (source, external_id), all in one transaction. Deletions are how
+ * sync sources such as HealthKit report removed samples: soft-deleted like delete_log, never hard.
+ */
+export async function batchLog(
+  ctx: Ctx,
+  input: { entries: LogInput[]; deletes?: LogDelete[]; atomic?: boolean; allow_duplicate?: boolean; dry_run?: boolean; source?: string; reason?: string },
+) {
+  const deletes = input.deletes ?? [];
+  if (input.entries.length + deletes.length > MAX_LOG_BATCH) throw badRequest(`At most ${MAX_LOG_BATCH} entries + deletes per call`);
+  if (!input.entries.length && !deletes.length) throw badRequest("Pass at least one entry or delete");
   const entries = input.entries.map((e) => ({ ...e, source: e.source ?? input.source }));
   const plans = await planLogs(ctx, entries, { allowDuplicate: input.allow_duplicate });
+  const delPlans = await planDeletes(ctx, deletes, input.source, entries, input.reason);
   const atomic = input.atomic !== false;
-  const failed = plans.filter((p) => !p.ok).length;
-  const counts = { created: 0, updated: 0, unchanged: 0, kept_deleted: 0, failed };
+  const failed = plans.filter((p) => !p.ok).length + delPlans.filter((p) => !p.ok).length;
+  const counts = { created: 0, updated: 0, unchanged: 0, kept_deleted: 0, deleted: 0, not_found: 0, already_deleted: 0, failed };
   const apply = !input.dry_run && !(atomic && failed);
   if (apply) {
-    const stmts = plans.filter((p) => p.ok).flatMap((p) => p.stmts);
+    const stmts = [...plans.filter((p) => p.ok).flatMap((p) => p.stmts), ...delPlans.filter((p) => p.ok).flatMap((p) => p.stmts)];
     if (stmts.length) await ctx.db.batch(stmts);
   }
   for (const p of plans) if (p.ok) counts[p.status!]++;
+  for (const p of delPlans) if (p.ok) counts[p.status]++;
   return {
     applied: apply,
     dry_run: !!input.dry_run,
@@ -497,7 +513,56 @@ export async function batchLog(ctx: Ctx, input: { entries: LogInput[]; atomic?: 
         ? { index: p.index, ok: true, status: apply || p.status === "unchanged" || p.status === "kept_deleted" ? p.status : `would_be_${p.status}`, entry: p.entry }
         : { index: p.index, ok: false, error: p.error },
     ),
+    delete_results: delPlans.map((p) =>
+      p.ok
+        ? { index: p.index, ok: true, status: apply || p.status !== "deleted" ? p.status : "would_be_deleted", source: p.source, external_id: p.external_id, entry: p.entry }
+        : { index: p.index, ok: false, source: p.source, external_id: p.external_id, error: p.error },
+    ),
   };
+}
+
+type DeletePlan =
+  | { index: number; ok: true; status: "deleted" | "not_found" | "already_deleted"; source: string; external_id: string; entry: ReturnType<typeof logOut> | null; stmts: D1PreparedStatement[] }
+  | { index: number; ok: false; source: string | null; external_id: string; error: { code: string; message: string }; stmts: [] };
+
+async function planDeletes(ctx: Ctx, deletes: LogDelete[], defaultSource: string | undefined, entries: LogInput[], reason?: string): Promise<DeletePlan[]> {
+  if (!deletes.length) return [];
+  const upserted = new Set(entries.filter((e) => e.source && e.external_id).map((e) => `${e.source}\u0000${e.external_id}`));
+  const wanted = deletes.map((d) => ({ source: d.source ?? defaultSource ?? null, external_id: d.external_id }));
+  const keys = [...new Set(wanted.filter((w) => w.source).map((w) => `${w.source}\u0000${w.external_id}`))];
+  const lookups: D1PreparedStatement[] = [];
+  for (let i = 0; i < keys.length; i += 45) {
+    const part = keys.slice(i, i + 45).map((k) => k.split("\u0000"));
+    lookups.push(ctx.db.prepare(`SELECT * FROM logs WHERE ${part.map(() => "(source = ? AND external_id = ?)").join(" OR ")}`).bind(...part.flat()));
+  }
+  const found = new Map<string, any>();
+  for (const r of lookups.length ? await ctx.db.batch(lookups) : []) for (const row of r.results as any[]) found.set(`${row.source}\u0000${row.external_id}`, row);
+  const now = nowIso();
+  const seen = new Set<string>();
+  return wanted.map((w, index): DeletePlan => {
+    const bad = (message: string): DeletePlan => ({ index, ok: false, source: w.source, external_id: w.external_id, error: { code: "validation_error", message }, stmts: [] });
+    if (!w.source) return bad("source is required to delete by external_id (set it on the delete or at the top level)");
+    const key = `${w.source}\u0000${w.external_id}`;
+    if (upserted.has(key)) return bad("The same (source, external_id) is also in entries; send one or the other");
+    if (seen.has(key)) return bad("Duplicate delete in this batch");
+    seen.add(key);
+    const row = found.get(key);
+    const base = { index, ok: true as const, source: w.source, external_id: w.external_id };
+    if (!row) return { ...base, status: "not_found", entry: null, stmts: [] };
+    if (row.deleted_at) return { ...base, status: "already_deleted", entry: logOut(row), stmts: [] };
+    const updated = { ...row, deleted_at: now, updated_at: now, updated_by_id: ctx.actor.id, updated_by_name: ctx.actor.name, updated_by_kind: ctx.actor.kind, version: row.version + 1 };
+    return {
+      ...base,
+      status: "deleted",
+      entry: logOut(updated),
+      stmts: [
+        ctx.db
+          .prepare(`UPDATE logs SET deleted_at = ?, updated_at = ?, updated_by_id = ?, updated_by_name = ?, updated_by_kind = ?, version = version + 1 WHERE id = ? AND version = ?`)
+          .bind(now, now, ctx.actor.id, ctx.actor.name, ctx.actor.kind, row.id, row.version),
+        eventStatement(ctx, { entityType: "log", entityId: row.id, cardId: row.card_id, action: "delete", before: logOut(row), after: logOut(updated), reason: reason ?? `Removed in ${w.source}` }, true).stmt,
+      ],
+    };
+  });
 }
 
 async function writeLog(ctx: Ctx, row: any, next: any, action: string, reason?: string | null, extra: { revertOf?: string; reviewable?: boolean } = {}) {

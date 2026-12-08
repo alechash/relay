@@ -21,7 +21,6 @@ import { importLogs } from "../core/logimport";
 import { LIBRARY_KINDS, listLibrary, logSaved, saveToLibrary, updateLibraryItem } from "../core/library";
 import { checkHabit, createHabit, habitStatuses, SCHEDULES, updateHabit } from "../core/habits";
 import { getDay, getProgress, getToday, weeklyReport, writeJournal } from "../core/insights";
-import { withIdempotency } from "../core/batch";
 import {
   batchLog,
   MAX_LOG_BATCH,
@@ -43,7 +42,9 @@ import { listCards, listLabels, searchCards, searchEverything, updateLabel } fro
 import { approveChanges, getEvent, listEvents, listReviews, rejectChanges, revertEvent } from "../core/history";
 import { createToken, listTokens, revokeToken, updateToken } from "../core/tokens";
 import { SCHEMA_VERSION } from "../db";
-import { cardRef, expectedVersion, op, reason, type Operation } from "./registry";
+import { versionInfo } from "../version";
+import { sync } from "../core/sync";
+import { cardRef, expectedVersion, idempotencyKey, op, reason, type Operation } from "./registry";
 
 const priority = z.enum(PRIORITIES).describe("none | low | medium | high | urgent");
 const date = z
@@ -53,12 +54,11 @@ const date = z
 const labels = z.array(z.string().min(1).max(64)).max(50);
 /** Options shared by every single-entry log tool (#65). */
 const logWriteOpts = {
-  idempotency_key: z.string().min(1).max(200).optional().describe("Retry-safe: a repeat with the same key returns the first result instead of logging twice"),
+  idempotency_key: idempotencyKey,
   source: z.string().min(1).max(64).optional().describe("Where this came from, e.g. 'apple_health', 'myfitnesspal'"),
   external_id: z.string().min(1).max(200).optional().describe("Stable id in the source: re-sending the same (source, external_id) updates instead of duplicating"),
   allow_duplicate: z.boolean().optional().describe("Log even if an identical entry exists within 10 minutes (otherwise 409 with duplicate_of)"),
 };
-const idem = <T>(ctx: any, key: string | undefined, run: () => Promise<T>) => withIdempotency(ctx, key ? `log:${key}` : undefined, run);
 
 const cardFilters = z.object({
   q: z.string().max(500).optional().describe("Text search: every term must appear in title or description"),
@@ -114,7 +114,8 @@ export const operations: Operation[] = [
       can_review: isHuman(ctx.actor),
       via: ctx.via,
       session_id: ctx.sessionId,
-      schema_version: SCHEMA_VERSION,
+      ...versionInfo(),
+      server_time: new Date().toISOString(),
       where_things_live: {
         tasks: "Cards on boards: search_cards, get_board, get_card",
         life_log: "Food, water, workouts, habit check-ins, body metrics, journal: list_logs, get_day, get_today, get_fitness_summary (not cards)",
@@ -122,6 +123,26 @@ export const operations: Operation[] = [
         start_here: "get_today",
       },
     }),
+  }),
+
+  op({
+    name: "sync",
+    method: "GET",
+    path: "/sync",
+    tag: "Meta",
+    summary: "Incremental sync for offline clients",
+    description:
+      "Everything that changed since `cursor`, in its current state: boards, columns, cards, comments, life-log entries, library items and habits. " +
+      "Omit cursor for a full snapshot. Keep calling with the returned cursor while has_more is true, then store it and call again later for deltas. " +
+      "Removals are the entity itself with archived=true or deleted=true (nothing is hard-deleted); `removed` lists ids that no longer exist at all. " +
+      "`order` gives the current order of live children for every container touched in the page (positions can be renumbered without a change event). " +
+      "`settings` (log settings, labels with colours) is always included.",
+    access: "read",
+    input: z.object({
+      cursor: z.string().max(40).optional().describe("Cursor from the previous sync response; omit for a full snapshot"),
+      limit: z.number().int().min(1).max(1000).optional().describe("Max entities per page (default 500)"),
+    }),
+    handler: (ctx, i) => sync(ctx, i),
   }),
 
   // ------------------------------------------------------------------ boards
@@ -363,7 +384,7 @@ export const operations: Operation[] = [
         .min(1)
         .max(MAX_BATCH),
       atomic: z.boolean().optional().describe("Default true: all-or-nothing validation"),
-      idempotency_key: z.string().min(1).max(200).optional(),
+      idempotency_key: idempotencyKey,
       detail: z.enum(["summary", "full"]).optional().describe("Card shape in results/cards. Default summary; full = same objects as get_card"),
       reason,
     }),
@@ -408,7 +429,7 @@ export const operations: Operation[] = [
         .min(1)
         .max(MAX_BATCH),
       atomic: z.boolean().optional().describe("Default true"),
-      idempotency_key: z.string().min(1).max(200).optional(),
+      idempotency_key: idempotencyKey,
       detail: z.enum(["summary", "full"]).optional().describe("Card shape in results/cards. Default summary"),
       reason,
     }),
@@ -891,7 +912,7 @@ export const operations: Operation[] = [
       const nutrients = Object.fromEntries(NUTRIENTS.filter((k) => i[k] !== undefined).map((k) => [k, i[k]]));
       if (!items?.length && !name) throw new ApiError("validation_error", "Provide items, or a name for a single item");
       const data = items?.length ? { meal, items, micros, ...nutrients } : { meal, items: [{ name, quantity, unit, micros, ...nutrients }] };
-      return idem(ctx, idempotency_key, () => createLog(ctx, { kind: "food", title, data, occurred_at, date: d, notes, tags, card_id, reason: r, source, external_id, allow_duplicate }));
+      return createLog(ctx, { kind: "food", title, data, occurred_at, date: d, notes, tags, card_id, reason: r, source, external_id, allow_duplicate });
     },
   }),
   op({
@@ -913,9 +934,7 @@ export const operations: Operation[] = [
     }),
     handler: (ctx, i) => {
       const factor = { ml: 1, l: 1000, oz: 29.5735, cup: 240 }[i.unit ?? "ml"];
-      return idem(ctx, i.idempotency_key, () =>
-        createLog(ctx, { kind: "water", data: { amount_ml: Math.round(i.amount * factor) }, occurred_at: i.occurred_at, date: i.date, notes: i.notes, reason: i.reason, source: i.source, external_id: i.external_id, allow_duplicate: i.allow_duplicate }),
-      );
+      return createLog(ctx, { kind: "water", data: { amount_ml: Math.round(i.amount * factor) }, occurred_at: i.occurred_at, date: i.date, notes: i.notes, reason: i.reason, source: i.source, external_id: i.external_id, allow_duplicate: i.allow_duplicate });
     },
   }),
   op({
@@ -945,7 +964,7 @@ export const operations: Operation[] = [
     }),
     handler: (ctx, i) => {
       const { title, occurred_at, date: d, notes, tags, card_id, reason: r, idempotency_key, source, external_id, allow_duplicate, skip_review: _s, ...data } = i as any;
-      return idem(ctx, idempotency_key, () => createLog(ctx, { kind: "workout", title, data, occurred_at, date: d, notes, tags, card_id, reason: r, source, external_id, allow_duplicate }));
+      return createLog(ctx, { kind: "workout", title, data, occurred_at, date: d, notes, tags, card_id, reason: r, source, external_id, allow_duplicate });
     },
   }),
   op({
@@ -972,7 +991,7 @@ export const operations: Operation[] = [
       ...logWriteOpts,
       reason,
     }),
-    handler: (ctx, i) => idem(ctx, i.idempotency_key, () => createLog(ctx, i)),
+    handler: (ctx, i) => createLog(ctx, i),
   }),
   op({
     name: "batch_log",
@@ -983,7 +1002,9 @@ export const operations: Operation[] = [
     description:
       "Each entry takes the same fields as log_entry (kind, title, data, occurred_at/date, notes, tags, card_id, source, external_id). All entries are validated and planned first, then written in a single transaction. " +
       "atomic (default true): any invalid entry or likely duplicate means nothing is written. Per-entry status: created | updated | unchanged | kept_deleted (you deleted it, so a sync won't bring it back). " +
-      "For syncs from another app, set source + external_id so re-running never duplicates. dry_run previews without writing.",
+      "For syncs from another app, set source + external_id so re-running never duplicates. " +
+      "`deletes` removes entries by (source, external_id), e.g. samples deleted in Apple Health: status deleted | not_found | already_deleted, in delete_results. Soft delete, revertible like delete_log. " +
+      "dry_run previews without writing.",
     access: "write",
     input: z.object({
       entries: z
@@ -1001,16 +1022,21 @@ export const operations: Operation[] = [
             external_id: z.string().min(1).max(200).optional(),
           }),
         )
-        .min(1)
-        .max(MAX_LOG_BATCH),
-      source: z.string().min(1).max(64).optional().describe("Default source for entries"),
+        .max(MAX_LOG_BATCH)
+        .optional(),
+      deletes: z
+        .array(z.object({ source: z.string().min(1).max(64).optional(), external_id: z.string().min(1).max(200) }))
+        .max(MAX_LOG_BATCH)
+        .optional()
+        .describe("Delete entries by (source, external_id); source defaults to the top-level source"),
+      source: z.string().min(1).max(64).optional().describe("Default source for entries and deletes"),
       atomic: z.boolean().optional(),
       allow_duplicate: z.boolean().optional(),
       dry_run: z.boolean().optional(),
-      idempotency_key: z.string().min(1).max(200).optional(),
+      idempotency_key: idempotencyKey,
       reason,
     }),
-    handler: (ctx, i) => idem(ctx, i.idempotency_key, () => batchLog(ctx, { ...i, entries: i.entries.map((e) => ({ ...e, reason: i.reason })) })),
+    handler: (ctx, i) => batchLog(ctx, { ...i, entries: (i.entries ?? []).map((e) => ({ ...e, reason: i.reason })) }),
   }),
   op({
     name: "import_logs",
@@ -1110,7 +1136,7 @@ export const operations: Operation[] = [
       ...logWriteOpts,
       reason,
     }),
-    handler: (ctx, i) => idem(ctx, i.idempotency_key, () => logSaved(ctx, i)),
+    handler: (ctx, i) => logSaved(ctx, i),
   }),
 
   // ---- habits (#63)
@@ -1373,6 +1399,7 @@ export const operations: Operation[] = [
 
 // Every write accepts skip_review. It is only honoured for tokens granted can_skip_review;
 // anyone else passing it gets a 403 (see runOperation).
+// Every non-GET operation accepts idempotency_key (handled once, in runOperation).
 for (const o of operations) {
   if (o.access === "write") {
     o.input = o.input.extend({
@@ -1381,6 +1408,9 @@ for (const o of operations) {
         .optional()
         .describe("Apply without queuing for sign-off. Only for tokens granted can_skip_review; otherwise the call is rejected. Recorded as auto-approved."),
     });
+  }
+  if (o.method !== "GET" && !o.input.shape.idempotency_key) {
+    o.input = o.input.extend({ idempotency_key: idempotencyKey });
   }
 }
 

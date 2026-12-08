@@ -7,6 +7,7 @@ import { API_PREFIX, errorResponse, handleApi, json } from "./rest";
 import { buildOpenApi } from "./openapi";
 import { handleHook, runScheduled } from "./core/webhooks";
 import { handleOAuth } from "./oauth";
+import { versionInfo } from "./version";
 
 export default {
   async fetch(req: Request, env: Env, exec: ExecutionContext): Promise<Response> {
@@ -17,7 +18,7 @@ export default {
       try {
         await ensureSchema(env.DB);
         const status = await adminStatus(env, env.DB);
-        return json({ ok: true, configured: status === "env" || status === "database", admin_token: status });
+        return json({ ok: true, configured: status === "env" || status === "database", admin_token: status, ...versionInfo() });
       } catch (err) {
         return json({ ok: false, error: String(err) }, 500);
       }

@@ -21,6 +21,8 @@ export interface Operation<S extends z.ZodObject = z.ZodObject> {
   access: Access;
   input: S;
   status?: number;
+  /** Response body schema: published in OpenAPI and enforced by the test suite (VALIDATE_OUTPUT). */
+  output?: z.ZodType;
   handler: (ctx: Ctx, input: z.infer<S>) => Promise<unknown>;
 }
 
@@ -40,3 +42,13 @@ export const expectedVersion = z
   .describe("Optimistic concurrency: fail with 409 if the entity's current version differs.");
 
 export const cardRef = z.string().min(1).describe("Card id (crd_…), number (42) or ref (#42)");
+
+/** Accepted by every write (REST also reads the Idempotency-Key header). */
+export const idempotencyKey = z
+  .string()
+  .min(1)
+  .max(200)
+  .optional()
+  .describe(
+    "Retry-safe writes: a repeat with the same key (per token, per operation) returns the first successful response with replayed=true instead of applying twice. Use a fresh UUID per logical change. Kept 7 days.",
+  );

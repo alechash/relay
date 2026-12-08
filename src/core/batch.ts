@@ -5,6 +5,7 @@ import { afterCardEvent, normLabels, type CreateCardInput, type UpdateCardInput 
 import { eventStatement } from "./events";
 import { positionAt, renumber, type Positioned } from "./positions";
 import { cardOut, commentOut } from "./serialize";
+export { withIdempotency } from "./idempotency";
 
 /**
  * Batch card writes, planned in memory and committed in ONE D1 batch (one transaction).
@@ -28,20 +29,6 @@ const errOf = (e: unknown) => (e instanceof ApiError ? { code: e.code, message: 
 /** Aborts the surrounding D1 batch if the previous write changed nothing (version moved underneath us). */
 const abortUnlessChanged = (db: D1Database) => db.prepare(`SELECT json(CASE WHEN changes() > 0 THEN '1' ELSE 'relay: concurrent edit' END)`);
 
-export async function withIdempotency<T>(ctx: Ctx, key: string | undefined, run: () => Promise<T>): Promise<T> {
-  if (!key) return run();
-  const prior = await ctx.db
-    .prepare(`SELECT response FROM idempotency_keys WHERE actor_id = ? AND key = ?`)
-    .bind(ctx.actor.id, key)
-    .first<{ response: string }>();
-  if (prior) return { ...JSON.parse(prior.response), replayed: true };
-  const result = await run();
-  await ctx.db
-    .prepare(`INSERT OR IGNORE INTO idempotency_keys (actor_id, key, response, created_at) VALUES (?, ?, ?, ?)`)
-    .bind(ctx.actor.id, key, JSON.stringify(result), nowIso())
-    .run();
-  return result;
-}
 
 function summarize(results: ItemResult[], atomic: boolean, applied: boolean) {
   const failed = results.filter((r) => !r.ok).length;
@@ -182,7 +169,7 @@ export async function batchCreateCards(
   input: { board_id?: string; column?: string; cards: BatchCreateItem[]; atomic?: boolean; idempotency_key?: string; reason?: string; detail?: "summary" | "full" },
 ) {
   const atomic = input.atomic !== false;
-  return withIdempotency(ctx, input.idempotency_key, async () => {
+  return (async () => {
     const items = input.cards.map((c) => ({ ...c, board_id: c.board_id ?? input.board_id, column: c.column ?? (c.column_id ? undefined : input.column) }));
     // Default board when the caller gave none and there's exactly one.
     if (items.some((i) => !i.board_id && !i.column_id)) {
@@ -260,7 +247,7 @@ export async function batchCreateCards(
       await afterCardEvent(ctx, eventId, "create", null, cardOut(row), reviewStatus);
     }
     return summarize(results, atomic, true);
-  });
+  })();
 }
 
 export async function batchUpdateCards(
@@ -268,7 +255,7 @@ export async function batchUpdateCards(
   input: { updates: BatchUpdateItem[]; atomic?: boolean; idempotency_key?: string; reason?: string; detail?: "summary" | "full" },
 ) {
   const atomic = input.atomic !== false;
-  return withIdempotency(ctx, input.idempotency_key, async () => {
+  return (async () => {
     // Load every referenced card in one or two queries (ids and #numbers).
     const refs = input.updates.map((u) => u.card_id.trim());
     const nums = refs.map((r) => /^#?(\d+)$/.exec(r)).filter(Boolean).map((m) => Number(m![1]));
@@ -369,5 +356,5 @@ export async function batchUpdateCards(
       await afterCardEvent(ctx, a.eventId, a.action, a.before, cardOut(a.row), a.reviewStatus);
     }
     return summarize(results, atomic, true);
-  });
+  })();
 }

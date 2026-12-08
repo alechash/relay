@@ -6,6 +6,7 @@ import { ApiError } from "./lib/errors";
 import { base64url, base64urlDecode, randomToken } from "./lib/util";
 import { operations, operationsByName } from "./ops";
 import { canAccess, jsonSchema, runOperation } from "./ops/run";
+import { serverVersion } from "./version";
 
 /**
  * Stateless MCP server over Streamable HTTP (JSON responses, no SSE).
@@ -14,16 +15,6 @@ import { canAccess, jsonSchema, runOperation } from "./ops/run";
  */
 
 const SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-/**
- * Server version changes whenever any tool's name or schema changes, so MCP clients that cache
- * tool lists by server version pick up new tools after a deploy.
- */
-const VERSION = (() => {
-  const sig = JSON.stringify(operations.map((o) => [o.name, o.access, jsonSchema(o.input)]));
-  let h = 2166136261;
-  for (let i = 0; i < sig.length; i++) h = Math.imul(h ^ sig.charCodeAt(i), 16777619);
-  return `1.${operations.length}.${(h >>> 0).toString(36)}`;
-})();
 
 const INSTRUCTIONS = `Relay is the user's personal task tracker: boards contain ordered columns, columns contain ordered cards.
 - Cards can be referenced by id (crd_…) or by number ("#42" or "42").
@@ -112,7 +103,7 @@ async function handleMessage(ctx: Ctx, msg: JsonRpcRequest, newSession: { value:
       return rpcResult(msg.id, {
         protocolVersion,
         capabilities: { tools: { listChanged: false }, resources: { listChanged: false, subscribe: false } },
-        serverInfo: { name: "relay", title: "Relay task tracker", version: VERSION },
+        serverInfo: { name: "relay", title: "Relay task tracker", version: serverVersion() },
         instructions: INSTRUCTIONS,
       });
     }

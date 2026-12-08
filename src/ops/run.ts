@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isHuman, type Ctx } from "../context";
+import { withIdempotency } from "../core/idempotency";
 import { ApiError } from "../lib/errors";
 import type { Operation } from "./registry";
 
@@ -37,7 +38,10 @@ export async function runOperation(ctx: Ctx, op: Operation, raw: unknown): Promi
       { issues: z.treeifyError(parsed.error) },
     );
   }
-  return op.handler(ctx, parsed.data);
+  const data = parsed.data as Record<string, unknown>;
+  const key = op.method !== "GET" && typeof data.idempotency_key === "string" ? data.idempotency_key : undefined;
+  // Scoped per operation so one key can't replay a different call's response.
+  return withIdempotency(ctx, key ? `${op.name}:${key}` : undefined, () => op.handler(ctx, parsed.data));
 }
 
 // ---------- schema helpers shared by REST query coercion and OpenAPI ----------
@@ -60,8 +64,8 @@ export function pathParams(path: string): string[] {
   return [...path.matchAll(/\{(\w+)\}/g)].map((m) => m[1]);
 }
 
-export function jsonSchema(schema: z.ZodType): Record<string, unknown> {
-  const out = z.toJSONSchema(schema, { io: "input", unrepresentable: "any" }) as Record<string, unknown>;
+export function jsonSchema(schema: z.ZodType, io: "input" | "output" = "input"): Record<string, unknown> {
+  const out = z.toJSONSchema(schema, { io, unrepresentable: "any" }) as Record<string, unknown>;
   delete out.$schema;
   return out;
 }

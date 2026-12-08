@@ -112,7 +112,9 @@ export async function handleApi(req: Request, env: Env, exec: ExecutionContext):
         if (typeof body !== "object" || body === null || Array.isArray(body)) throw new ApiError("bad_request", "Request body must be a JSON object");
       }
     }
-    const input = { ...coerceQuery(route.op, url.searchParams), ...body, ...params };
+    const input: Record<string, unknown> = { ...coerceQuery(route.op, url.searchParams), ...body, ...params };
+    const idemHeader = req.headers.get("Idempotency-Key");
+    if (idemHeader && input.idempotency_key === undefined && req.method !== "GET") input.idempotency_key = idemHeader;
 
     const ctx: Ctx = {
       env,

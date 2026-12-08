@@ -1086,7 +1086,7 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     assert.equal(dry.results[0].status, "would_be_created");
     assert.equal((await ok("GET", "/logs?date_from=2026-05-01&date_to=2026-05-01")).total, 0);
     const good = await ok("POST", "/logs/batch", { body: { source: "sync", entries } });
-    assert.deepEqual(good.counts, { created: 3, updated: 0, unchanged: 0, kept_deleted: 0, failed: 0 });
+    assert.deepEqual(good.counts, { created: 3, updated: 0, unchanged: 0, kept_deleted: 0, deleted: 0, not_found: 0, already_deleted: 0, failed: 0 });
     const again = await ok("POST", "/logs/batch", { body: { source: "sync", entries } });
     assert.equal(again.counts.unchanged, 3);
 
@@ -1349,6 +1349,94 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     assert.match(me.where_things_live.life_log, /list_logs/);
     const init = await mcp(ADMIN, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
     assert.match(init.data.result.instructions, /search_everything/);
+  });
+
+  test("iOS: versions, generic idempotency (body + header), per-op key scope", async () => {
+    const me = await ok("GET", "/me");
+    assert.equal(me.api_version, 1);
+    assert.match(me.server_version, /^1\.\d+\.[0-9a-z]+$/);
+    assert.ok(me.schema_version >= 11);
+    const health = await (await fetch(`${BASE}/healthz`)).json();
+    assert.equal(health.server_version, me.server_version);
+
+    const todo = col("To do");
+    const a = await ok("POST", "/cards", { body: { board_id: board.id, column_id: todo, title: "Idem A", idempotency_key: "ios-1" } });
+    const b = await ok("POST", "/cards", { body: { board_id: board.id, column_id: todo, title: "Idem A", idempotency_key: "ios-1" } });
+    assert.equal(b.id, a.id);
+    assert.equal(b.replayed, true);
+    const h1 = await ok("POST", "/cards", { body: { board_id: board.id, column_id: todo, title: "Idem H" }, headers: { "Idempotency-Key": "ios-2" } });
+    const h2 = await ok("POST", "/cards", { body: { board_id: board.id, column_id: todo, title: "Idem H" }, headers: { "Idempotency-Key": "ios-2" } });
+    assert.equal(h2.id, h1.id);
+    // Same key on a different operation does not replay the card.
+    const c = await ok("POST", `/cards/${a.id}/comments`, { body: { body: "hi", idempotency_key: "ios-1" } });
+    assert.equal(c.card_id, a.id);
+    assert.notEqual(c.replayed, true);
+    // A failed call is not stored, so the retry really retries.
+    const bad = await call("PATCH", `/cards/${a.id}`, { body: { title: "x", expected_version: 999, idempotency_key: "ios-3" } });
+    assert.equal(bad.status, 409);
+    const good = await ok("PATCH", `/cards/${a.id}`, { body: { title: "Idem A2", idempotency_key: "ios-3" } });
+    assert.equal(good.title, "Idem A2");
+  });
+
+  test("iOS: /sync full snapshot pages, then deltas with tombstones and order", async () => {
+    const pages = [];
+    let cursor;
+    for (let i = 0; i < 50; i++) {
+      const r = await ok("GET", `/sync?limit=7${cursor ? `&cursor=${cursor}` : ""}`);
+      pages.push(r);
+      cursor = r.cursor;
+      if (!r.has_more) break;
+    }
+    assert.ok(pages.length > 1, "small limit should page");
+    assert.equal(pages[0].full, true);
+    const ids = new Set(pages.flatMap((p) => [...p.boards, ...p.columns, ...p.cards, ...p.logs, ...p.habits, ...p.library, ...p.comments].map((x) => x.id)));
+    assert.ok(ids.has(board.id));
+    assert.ok(pages.some((p) => p.settings.log && Array.isArray(p.settings.labels)));
+
+    const idle = await ok("GET", `/sync?cursor=${cursor}`);
+    assert.equal(idle.has_more, false);
+    assert.equal(idle.full, false);
+    assert.equal(idle.cards.length + idle.logs.length + idle.boards.length, 0);
+    assert.equal(idle.cursor, cursor);
+
+    const todo = col("To do");
+    const card = await ok("POST", "/cards", { body: { board_id: board.id, column_id: todo, title: "Sync me", position: 0 } });
+    const log = await ok("POST", "/logs/water", { body: { amount: 250 } });
+    const d1 = await ok("GET", `/sync?cursor=${cursor}`);
+    assert.deepEqual(d1.cards.map((c) => c.id), [card.id]);
+    assert.deepEqual(d1.logs.map((l) => l.id), [log.id]);
+    assert.equal(d1.order.cards[todo][0], card.id, "order lists the column's live cards");
+    await ok("PATCH", `/cards/${card.id}`, { body: { archived: true } });
+    await ok("DELETE", `/logs/${log.id}`);
+    const d2 = await ok("GET", `/sync?cursor=${d1.cursor}`);
+    assert.equal(d2.cards[0].archived, true);
+    assert.equal(d2.logs[0].deleted, true);
+    assert.ok(!d2.order.cards[todo].includes(card.id));
+    assert.equal((await call("GET", "/sync?cursor=bogus")).status, 400);
+  });
+
+  test("iOS: batch_log deletes by (source, external_id), atomically with upserts", async () => {
+    const up = await ok("POST", "/logs/batch", {
+      body: { source: "apple_health", entries: [{ kind: "water", data: { amount_ml: 300 }, external_id: "hk-1" }, { kind: "water", data: { amount_ml: 400 }, external_id: "hk-2" }] },
+    });
+    assert.equal(up.counts.created, 2);
+    const del = await ok("POST", "/logs/batch", {
+      body: { source: "apple_health", entries: [{ kind: "water", data: { amount_ml: 500 }, external_id: "hk-3" }], deletes: [{ external_id: "hk-1" }, { external_id: "nope" }] },
+    });
+    assert.equal(del.counts.deleted, 1);
+    assert.equal(del.counts.not_found, 1);
+    assert.equal(del.counts.created, 1);
+    assert.equal(del.delete_results[0].entry.deleted, true);
+    const again = await ok("POST", "/logs/batch", { body: { deletes: [{ source: "apple_health", external_id: "hk-1" }] } });
+    assert.equal(again.delete_results[0].status, "already_deleted");
+    // Re-sending a deleted sample keeps it deleted (kept_deleted), as before.
+    const resend = await ok("POST", "/logs/batch", { body: { source: "apple_health", entries: [{ kind: "water", data: { amount_ml: 300 }, external_id: "hk-1" }] } });
+    assert.equal(resend.results[0].status, "kept_deleted");
+    // Invalid delete (no source) blocks the whole atomic batch.
+    const bad = await ok("POST", "/logs/batch", { body: { entries: [{ kind: "water", data: { amount_ml: 1 }, source: "x", external_id: "y" }], deletes: [{ external_id: "hk-2" }] } });
+    assert.equal(bad.applied, false);
+    assert.equal(bad.delete_results[0].ok, false);
+    assert.equal((await call("POST", "/logs/batch", { body: {} })).status, 400);
   });
 
   test("revoked tokens stop working", async () => {
