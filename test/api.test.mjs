@@ -1378,6 +1378,10 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     const good = await ok("PATCH", `/cards/${a.id}`, { body: { title: "Idem A2", idempotency_key: "ios-3" } });
     assert.equal(good.title, "Idem A2");
 
+    // DELETE accepts a JSON body as well as query parameters.
+    await ok("POST", `/cards/${a.id}/labels`, { body: { labels: ["ios", "keep"] } });
+    const unlabelled = await ok("DELETE", `/cards/${a.id}/labels`, { body: { labels: ["ios"] } });
+    assert.deepEqual(unlabelled.labels, ["keep"]);
     const comments = await ok("GET", `/cards/${a.id}/comments`);
     assert.equal(comments.comments[0].id, c.id);
     const gone = await ok("DELETE", `/comments/${c.id}`);

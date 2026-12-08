@@ -101,7 +101,8 @@ export async function handleApi(req: Request, env: Env, exec: ExecutionContext):
     route.params.forEach((p, i) => (params[p] = decodeURIComponent(m[i + 1])));
 
     let body: Record<string, unknown> = {};
-    if (req.method !== "GET" && req.method !== "DELETE") {
+    // DELETE may carry a JSON body too (e.g. remove_card_labels {"labels": [...]}); query params also work.
+    if (req.method !== "GET") {
       const text = await req.text();
       if (text.trim()) {
         try {
