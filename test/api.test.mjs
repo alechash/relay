@@ -1248,6 +1248,9 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     const j4 = await ok("POST", "/journal", { body: { mood: 5 } });
     assert.equal(j4.data.mood, 5);
     assert.equal(j4.data.intention, "Be present at dinner.");
+    const cleared = await ok("POST", "/journal", { body: { mood: null } });
+    assert.equal(cleared.data.mood, undefined);
+    assert.equal(cleared.data.intention, "Be present at dinner.");
     await ok("POST", "/journal", { body: { mood: 4 } });
     const empty = await call("POST", "/journal", { body: {} });
     assert.equal(empty.status, 400);

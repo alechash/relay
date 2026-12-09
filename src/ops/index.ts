@@ -784,14 +784,14 @@ export const operations: Operation[] = [
     tag: "Life log",
     summary: "Write in the day's journal (appends by default), set the day's mood or intention",
     description:
-      "One journal entry per day. Text is appended to that day's entry unless append is false (replace). Optional mood 1-5. " +
-      "Optional intention: one short line on what would make the day good (replaces the previous one; empty string clears it). " +
+      "One journal entry per day. Text is appended to that day's entry unless append is false (replace). " +
+      "Optional mood 1-5 (null clears it). Optional intention: one short line on what would make the day good (replaces the previous one; empty string clears it). " +
       "At least one of text, mood or intention is required.",
     access: "write",
     input: z.object({
       text: z.string().min(1).max(20000).optional(),
       date: date.optional(),
-      mood: z.number().int().min(1).max(5).optional(),
+      mood: z.number().int().min(1).max(5).nullable().optional().describe("1-5; null clears it"),
       intention: z.string().max(280).optional().describe("The day's intention; \"\" clears it"),
       append: z.boolean().optional().describe("Default true"),
       reason,

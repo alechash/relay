@@ -49,7 +49,7 @@ async function taskActivity(ctx: Ctx, from: string, to: string, tz: string) {
 // ---------------------------------------------------------------- journal & day timeline (#66)
 
 /** One journal entry per day; by default new text is appended to it. */
-export async function writeJournal(ctx: Ctx, input: { text?: string; date?: string; mood?: number; intention?: string; append?: boolean; reason?: string }) {
+export async function writeJournal(ctx: Ctx, input: { text?: string; date?: string; mood?: number | null; intention?: string; append?: boolean; reason?: string }) {
   const added = input.text?.trim() ?? "";
   if (!added && input.mood === undefined && input.intention === undefined) {
     throw badRequest("Pass text, mood or intention.");
@@ -62,7 +62,7 @@ export async function writeJournal(ctx: Ctx, input: { text?: string; date?: stri
   const prev = parseJson<any>(existing?.data, {});
   const prevText: string = prev.text ?? "";
   const text = !added ? prevText : input.append !== false && prevText ? `${prevText}\n\n${added}` : added;
-  const mood = input.mood ?? prev.mood;
+  const mood = input.mood === null ? undefined : input.mood ?? prev.mood;
   const intention = input.intention !== undefined ? input.intention.trim() : prev.intention;
   return createLog(ctx, {
     kind: "journal",
