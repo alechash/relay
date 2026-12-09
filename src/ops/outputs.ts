@@ -178,7 +178,7 @@ export const Token = z
 export const LogData = json.describe(
   "Kind-specific payload. food: {meal?, items[{name, quantity?, unit?, calories?, protein_g?, carbs_g?, fat_g?, fiber_g?, sugar_g?, sodium_mg?, micros?}], totals{...}}; " +
     "water: {amount_ml}; workout: {type?, duration_min?, distance_km?, calories_burned?, exercises[{name, sets[{reps?, weight_kg?, duration_s?, distance_m?}]}], volume_kg?}; " +
-    "habit: {habit, done, value?, unit?}; metric: {name, value, unit?}; journal: {text, mood?}; custom kinds: free-form.",
+    "habit: {habit, done, value?, unit?}; metric: {name, value, unit?}; journal: {text, mood?, intention?}; custom kinds: free-form.",
 );
 
 const logFields = {
@@ -311,7 +311,7 @@ const Progress = z.record(str, z.object({ target: num, value: nnum, pct: nnum })
 const TaskRef = z.object({ id: str, ref: str, title: str, board: str });
 const TaskDue = TaskRef.extend({ status: str, due_on: nstr, priority: str });
 const DayHabit = z.object({ id: str, name: str, scheduled: bool, due: bool, done: bool, value: nnum, target: nnum, unit: nstr, streak: num });
-const Journal = z.object({ id: str, text: str, mood: nnum, updated_at: ts }).nullable();
+const Journal = z.object({ id: str, text: str, mood: nnum, intention: z.string().nullable(), updated_at: ts }).nullable();
 const MetricPoint = z.object({ date, value: num, avg_7d: num });
 const WeekRow = z.object({
   week: date,

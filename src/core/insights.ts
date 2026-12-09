@@ -49,22 +49,29 @@ async function taskActivity(ctx: Ctx, from: string, to: string, tz: string) {
 // ---------------------------------------------------------------- journal & day timeline (#66)
 
 /** One journal entry per day; by default new text is appended to it. */
-export async function writeJournal(ctx: Ctx, input: { text: string; date?: string; mood?: number; append?: boolean; reason?: string }) {
+export async function writeJournal(ctx: Ctx, input: { text?: string; date?: string; mood?: number; intention?: string; append?: boolean; reason?: string }) {
+  const added = input.text?.trim() ?? "";
+  if (!added && input.mood === undefined && input.intention === undefined) {
+    throw badRequest("Pass text, mood or intention.");
+  }
   const tz = await logTz(ctx);
   const date = input.date ?? localDate(nowIso(), tz);
   checkDate(date);
   const existing = await ctx.db.prepare(`SELECT * FROM logs WHERE source = 'journal' AND external_id = ?`).bind(date).first<any>();
   if (existing?.deleted_at) await deleteLog(ctx, { log_id: existing.id, restore: true, reason: "Journal written again" });
   const prev = parseJson<any>(existing?.data, {});
-  const text = input.append !== false && prev.text ? `${prev.text}\n\n${input.text.trim()}` : input.text.trim();
+  const prevText: string = prev.text ?? "";
+  const text = !added ? prevText : input.append !== false && prevText ? `${prevText}\n\n${added}` : added;
+  const mood = input.mood ?? prev.mood;
+  const intention = input.intention !== undefined ? input.intention.trim() : prev.intention;
   return createLog(ctx, {
     kind: "journal",
     title: `Journal ${date}`,
     date,
-    data: { text, ...(input.mood !== undefined ? { mood: input.mood } : prev.mood !== undefined ? { mood: prev.mood } : {}) },
+    data: { text, ...(mood !== undefined ? { mood } : {}), ...(intention ? { intention } : {}) },
     source: "journal",
     external_id: date,
-    reason: input.reason ?? "Journal",
+    reason: input.reason ?? (added ? "Journal" : input.intention !== undefined ? "Intention" : "Mood"),
   });
 }
 
@@ -88,7 +95,15 @@ export async function getDay(ctx: Ctx, input: { date?: string }) {
   return {
     date,
     timezone: tz,
-    journal: journal ? { id: journal.id, text: (journal.data as any).text ?? "", mood: (journal.data as any).mood ?? null, updated_at: journal.updated_at } : null,
+    journal: journal
+      ? {
+          id: journal.id,
+          text: (journal.data as any).text ?? "",
+          mood: (journal.data as any).mood ?? null,
+          intention: (journal.data as any).intention ?? null,
+          updated_at: journal.updated_at,
+        }
+      : null,
     totals: summary.days[0],
     progress: summary.progress,
     habits: habits.habits.map((h) => ({ id: h.id, name: h.name, scheduled: h.today.scheduled, due: h.today.due, done: h.today.done, value: h.today.value, target: h.target_value, unit: h.unit, streak: h.streak.current })),

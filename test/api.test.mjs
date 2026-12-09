@@ -1240,12 +1240,24 @@ console.log(JSON.stringify({ is_error: false, result: "did it: " + prompt.split(
     assert.equal(j2.id, j1.id);
     assert.equal(j2.data.text, "Good focus this morning.\n\nAfternoon slump.");
     assert.equal(j2.data.mood, 4);
+    // Intention and mood can be set without writing text; text is kept.
+    const j3 = await ok("POST", "/journal", { body: { intention: "  Be present at dinner. " } });
+    assert.equal(j3.id, j1.id);
+    assert.equal(j3.data.intention, "Be present at dinner.");
+    assert.equal(j3.data.text, "Good focus this morning.\n\nAfternoon slump.");
+    const j4 = await ok("POST", "/journal", { body: { mood: 5 } });
+    assert.equal(j4.data.mood, 5);
+    assert.equal(j4.data.intention, "Be present at dinner.");
+    await ok("POST", "/journal", { body: { mood: 4 } });
+    const empty = await call("POST", "/journal", { body: {} });
+    assert.equal(empty.status, 400);
 
     const day = await ok("GET", `/days/${today}`);
     assert.ok(day.tasks.completed.some((c) => c.id === t2.id));
     assert.ok(day.tasks.created.some((c) => c.id === t1.id));
     assert.ok(day.tasks.commented.some((c) => c.id === t1.id));
     assert.equal(day.journal.mood, 4);
+    assert.equal(day.journal.intention, "Be present at dinner.");
     assert.ok(day.timeline.some((x) => x.type === "log" && x.title === "Lunch bowl"));
     assert.ok(day.timeline.some((x) => x.type === "task" && x.kind === "completed"));
     assert.ok(day.timeline.every((x, i, a) => i === 0 || a[i - 1].at <= x.at), "chronological");
